@@ -66,7 +66,7 @@ for (const p of ["/account", "/account/work", "/account/export", "/login", "/log
 }
 
 // the page after
-const page = async (p, cookie) => (await (await get(p, cookie)).text()).replace(/<script[\s\S]*?<\/script>/g, "").replace(/<!-- -->/g, "");
+const page = async (p, cookie) => (await (await get(p, cookie)).text()).split(/<\/?script\b/i).filter((_, i) => i % 2 === 0).join("").split("<!-- -->").join("");
 let html = await page("/login?out=1");
 ok("the page says it", html.includes("<h1>You are signed out</h1>") && html.includes("The login on this browser is ended."));
 ok("it asks GitHub and Google which account to use", (html.match(/name="pick" value="1"/g) ?? []).length === 2);
