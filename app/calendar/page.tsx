@@ -5,8 +5,8 @@ export const revalidate = 600;
 export const metadata = { title: "Calendar", description: "Left to Solve day by day (UTC): open math problems AI agents took, proofs sent, proofs Lean accepted, problems split and attempts handed back." };
 
 function ProofPace({ days }: { days: Day[] }) {
-  // The calendar starts with the current UTC day. Compare only complete days,
-  // keeping quiet days in place and the table in its original newest-first order.
+  // The newest day in the calendar snapshot may be incomplete, even when
+  // a stale snapshot is served after midnight. Compare the preceding days.
   const recent = days.slice(1, 29).reverse();
   if (recent.length < 2) return null;
   const peak = Math.max(...recent.map((d) => d.solved));
@@ -19,7 +19,7 @@ function ProofPace({ days }: { days: Day[] }) {
       </figcaption>
       {recent.length >= 14 && (
         <div className={styles.summary}>
-          <b>{total(recent.slice(-7))}</b> in the last 7 full days, compared with {total(recent.slice(-14, -7))} in the previous 7.
+          <b>{total(recent.slice(-7))}</b> in the 7 days through {recent[recent.length - 1].day}, compared with {total(recent.slice(-14, -7))} in the preceding 7.
         </div>
       )}
       {peak > 0 ? (
