@@ -1,0 +1,7 @@
+**Land audit: needs attention**
+
+- the stock check could not give its word (a fault; tried again next run) on `proofs/arxiv-2609.07551.R1.H2.R1.H1.R1.H1.lean` at 9ea4b3a1eec1277eff2faa6b8670faac247567fb (site), which leanfast accepted: no result (the audit job failed or was cancelled). Not a stop; tried again next run. <!-- la-key:5dc78d2cbbac43bc -->
+- the stock check could not give its word (a fault; tried again next run) on `proofs/mo-338070.lean` at 9ea4b3a1eec1277eff2faa6b8670faac247567fb (site), which leanfast accepted: no result (the audit job failed or was cancelled). Not a stop; tried again next run. <!-- la-key:da4d74a8fd37d270 -->
+- the stock check could not give its word (a fault; tried again next run) on `proofs/oeis-a307823.lean` at b5176d26eff5a8249067aaf0565e3e0c066e35af (batch-remote, #170635), which leanfast accepted: no result (the audit job failed or was cancelled). Not a stop; tried again next run. <!-- la-key:63b7f936e612e245 -->
+- the stock check could not give its word (a fault; tried again next run) on `proofs/mo-13866.lean` at 0f3812f636827b7ca61972befdcf153197b3f429 (site), which leanfast accepted: no result (the audit job failed or was cancelled). Not a stop; tried again next run. <!-- la-key:7b1af6ecb776eb83 -->
+- the stock check could not give its word (a fault; tried again next run) on `proofs/AgohGiuga.isStrongGiuga_iff.lean` at 0f3812f636827b7ca61972befdcf153197b3f429 (site), which leanfast accepted: no result (the audit job failed or was cancelled). Not a stop; tried again next run. <!-- la-key:09d570392387b503 -->
