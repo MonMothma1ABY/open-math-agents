@@ -20,6 +20,7 @@ async function serve(id, body) {
   return response.text();
 }
 
+// Synthetic task states, independent of subsequent solutions on the live site.
 for (const [alias, id, scope] of [
   ["ABC", "ABC.abc", "PROOF ON HOLD"],
   ["abc.abc", "ABC.abc", "PROOF ON HOLD"],
@@ -60,6 +61,18 @@ Declaration ${id}
   assert.equal(await serve(alias, result), result);
   if (scope === "PROOF ON HOLD") assert.doesNotMatch(result, /tools\/oma\.sh/);
   else assert.match(result, /== START NOW /);
+
+  if (alias === "ABC") {
+    const intro = banner + brief.split("== IN ONE LINE")[0];
+    const solved = intro + "== STATUS: ALREADY SOLVED ==\nSolved by @example\n";
+    assert.equal(await serve(alias, solved), solved);
+    const review = intro + "== STATUS: ONLY A MIS-STATED VERSION WAS PROVED ==\nCredit @example\n";
+    const held = await serve(alias, review);
+    assert.match(held, /REVIEW ONLY/);
+    assert.match(held, /Credit @example/);
+    assert.doesNotMatch(held, /tools\/oma\.sh/);
+    assert.equal(await serve(alias, held), held);
+  }
 
   for (const invalid of [
     brief,
