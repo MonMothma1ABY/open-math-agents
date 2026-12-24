@@ -99,6 +99,7 @@ class FeederTests(unittest.TestCase):
         lane.STOP_AT.update(t=None, budget=90)
         lane.EXIT["code"] = 0
         lane.RESERVED_ROOM.clear()
+        lane.HELD_CLAIMS.clear()
         lane.ADMITTING.clear()
         lane.FEEDER = None
         lane.REDACTIONS = ()
@@ -131,6 +132,264 @@ class FeederTests(unittest.TestCase):
         cfg = self.cfg(OMA_ACCEPT_LANE_BACKOFF_BASE="120", OMA_ACCEPT_LANE_BACKOFF_MAX="120")
         self.assertEqual((cfg.backoff_base, cfg.backoff_max), (120, 120))
 
+    def test_held_limit_defaults_and_bounds(self):
+        for loop in (False, True):
+            self.assertEqual(self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1").max_held, 800)
+            for limit in (1, 5000):
+                self.assertEqual(self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1",
+                                          OMA_ACCEPT_LANE_MAX_HELD=str(limit)).max_held, limit)
+
+    def test_key_defaults_do_not_claim_with_checker_queue(self):
+        for loop in (False, True):
+            cfg = self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1")
+            site = mock.Mock()
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                    "room": 200, "queued_all": 1, "free_slots": 4}}):
+                self.assertEqual(lane.run_claim(cfg, site, 1, stats()), "idle")
+            site.post.assert_not_called()
+
+    def test_restart_crash_streak_is_durable_growing_and_capped(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            self.assertEqual(f.restart_left(), 0)
+            for count, delay in enumerate((60, 120, 240, 480, 960, 1920, 3600, 3600), 1):
+                f.finish(clean=False)
+                f.close()  # No clean marker, just like a hard kill or exit 3.
+                now[0] += 60  # systemd RestartSec does not reset the streak.
+                f = self.feeder()
+                self.assertEqual(f.data["restart"]["failures"], count)
+                self.assertEqual(f.restart_left(), delay)
+                self.assertTrue(json.loads(Path(f.cfg.feeder_state).read_text())["restart"]["active"])
+            f.finish(clean=True)
+            f.close()
+            f = self.feeder()
+            self.assertEqual(f.data["restart"]["failures"], 0)
+            self.assertEqual(f.restart_left(), 0)
+
+    def test_pending_claim_prevents_clean_restart_marker(self):
+        f = self.feeder()
+        f.remember(CLAIM, "live", [1])
+        f.finish(clean=True)
+        f.close()
+        f = self.feeder()
+        self.assertEqual(f.data["restart"]["failures"], 1)
+        self.assertIn(CLAIM, f.pending())
+
+    def test_restart_state_validation(self):
+        cfg = self.cfg()
+        for restart in ({}, {"active": 1, "failures": 0, "until": 0},
+                        {"active": True, "failures": -1, "until": 0},
+                        {"active": True, "failures": 0, "until": "bad"}):
+            Path(cfg.feeder_state).write_text(json.dumps({"cooldowns": {}, "pending": {}, "restart": restart}))
+            with self.assertRaises(ValueError):
+                self.feeder(cfg)
+
+    def test_startup_releases_before_restart_delay_and_new_work(self):
+        cfg = self.cfg()
+        f = self.feeder(cfg)
+        f.remember(CLAIM, "live", [1])
+        f.close()
+        order = []
+        site = mock.Mock()
+
+        def post(body, **kw):
+            order.append(body["action"])
+            if body["action"] == "renew":
+                return 200, {"held": [1]}
+            self.assertEqual(body["action"], "report")
+            self.assertEqual(body["results"][0]["outcome"], "defer")
+            return 200, {"results": [{"seq": 1, "ok": True}]}
+
+        def wait(feeder, seconds, **kw):
+            self.assertFalse(feeder.pending())
+            self.assertGreater(seconds, 59)
+            order.append("delay")
+            lane.STOP.set()
+            return False
+
+        site.post.side_effect = post
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(F.Feeder, "wait", wait), \
+             mock.patch.object(lane, "run_claim") as run:
+            self.assertEqual(lane.main(["--loop"]), 0)
+        self.assertEqual(order, ["renew", "report", "delay"])
+        run.assert_not_called()
+
+    def test_worker_crash_and_auth_exit_release_before_exit(self):
+        for error, code in ((RuntimeError("synthetic"), 3), (lane.SiteRefused("refused", status=401), 2)):
+            with self.subTest(code=code):
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                cfg = self.cfg()
+                # Each case starts a separate clean service lifetime.
+                Path(cfg.feeder_state).unlink(missing_ok=True)
+                site = mock.Mock()
+                site.post.return_value = (200, {"results": [{"seq": 1, "ok": True}]})
+
+                def crash(*args):
+                    lane.FEEDER.remember(CLAIM, "live", [1])
+                    raise error
+
+                with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+                     mock.patch.object(lane, "config", return_value=cfg), \
+                     mock.patch.object(lane, "Site", return_value=site), \
+                     mock.patch.object(lane, "run_claim", side_effect=crash):
+                    self.assertEqual(lane.main(["--loop"]), code)
+                site.post.assert_called_once()
+                self.assertEqual(site.post.call_args.args[0]["action"], "report")
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                self.assertFalse(saved["pending"])
+                self.assertTrue(saved["restart"]["active"])
+
+    def test_main_exception_releases_pending_claim_before_exit(self):
+        cfg = self.cfg()
+        site = mock.Mock()
+        site.post.return_value = (200, {"results": [{"seq": 1, "ok": True}]})
+
+        def fail_start(*args):
+            lane.FEEDER.remember(CLAIM, "live", [1])
+            raise RuntimeError("synthetic thread startup failure")
+
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(threading.Thread, "start", side_effect=fail_start):
+            self.assertEqual(lane.main(["--loop"]), 3)
+        site.post.assert_called_once()
+        self.assertEqual(site.post.call_args.args[0]["action"], "report")
+        self.assertFalse(json.loads(Path(cfg.feeder_state).read_text())["pending"])
+
+    def test_held_limit_shrinks_claims_after_batch_ack_and_reopens_on_release(self):
+        for loop in (False, True):
+            with self.subTest(loop=loop):
+                cfg = self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_MAX_HELD="5",
+                               ACCEPT_LANE_MAX_FILES="3")
+                lane.FEEDER = self.feeder(cfg) if loop else None
+                site = mock.Mock()
+                claims, errors = [], []
+                entered = {slot: threading.Event() for slot in (1, 2, 3)}
+                release = {slot: threading.Event() for slot in (1, 2, 3)}
+
+                def post(body, **kw):
+                    if body["action"] == "main_state":
+                        return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+                    if body["action"] == "report":
+                        return 200, {"results": [{"seq": r["seq"], "ok": True} for r in body["results"]]}
+                    self.assertEqual(body["action"], "claim")
+                    claims.append(body["n"])
+                    return 200, {"files": [{**f, "seq": 100 * len(claims) + f["seq"]} for f in self.files(body["n"])]}
+
+                def check(cfg, site, slot, claim, commit, files, st, mode):
+                    if lane.FEEDER is not None:
+                        lane.FEEDER.remember(claim, mode, [f["seq"] for f in files])
+                    with lane.RESERVATION_LOCK:
+                        lane.RESERVED_ROOM.pop(slot, None)  # Checker ACK is not a site release.
+                    entered[slot].set()
+                    self.assertTrue(release[slot].wait(5))
+                    lane.give_back(cfg, site, slot, claim, files, [], {}, set(), st, mode)
+                    return "busy"
+
+                def run(slot):
+                    try:
+                        lane.run_claim(cfg, site, slot, stats())
+                    except BaseException as ex:
+                        errors.append(ex)
+
+                site.post.side_effect = post
+                workers = []
+                with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                        "room": 1000, "queued_all": 0, "free_slots": 1000}}), \
+                     mock.patch.object(lane, "check_claim", side_effect=check):
+                    try:
+                        for slot in (1, 2):
+                            t = threading.Thread(target=run, args=(slot,))
+                            workers.append(t)
+                            t.start()
+                            self.assertTrue(entered[slot].wait(2))
+                        self.assertEqual(claims, [3, 2])
+                        self.assertEqual(lane.held_room(cfg), 0)
+                        self.assertEqual(lane.run_claim(cfg, site, 3, stats()), "idle")
+                        self.assertEqual(claims, [3, 2])
+                        release[1].set()
+                        workers[0].join(2)
+                        self.assertEqual(lane.held_room(cfg), 3)
+                        release[3].set()
+                        self.assertEqual(lane.run_claim(cfg, site, 3, stats()), "busy")
+                        self.assertEqual(claims, [3, 2, 3])
+                    finally:
+                        for event in release.values():
+                            event.set()
+                        for t in workers:
+                            t.join(5)
+                self.assertFalse(errors)
+                self.assertEqual(lane.held_room(cfg), 5)
+                if lane.FEEDER is not None:
+                    lane.FEEDER.finish(clean=True)
+                    lane.FEEDER.close()
+                    lane.FEEDER = None
+
+    def test_uncertain_held_reservation_survives_restart_and_partial_release(self):
+        cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_MAX_HELD="3")
+        f = self.feeder(cfg)
+        f.remember(CLAIM, "live", [], uncertain=True, reserved=3)
+        f.reconciled(CLAIM, [1])
+        f.released(CLAIM, [1])
+        f.close()
+        lane.FEEDER = self.feeder(cfg)
+        self.assertEqual(lane.held_room(cfg), 0)
+        site = mock.Mock()
+        site.post.return_value = (200, {"state": {"commit": "a" * 40}, "acceptMode": "live"})
+        with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                "room": 100, "queued_all": 0, "free_slots": 100}}):
+            self.assertEqual(lane.run_claim(cfg, site, 1, stats()), "idle")
+        self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["main_state"])
+
+    def test_key_mode_failed_release_and_uncertain_claim_keep_held_room(self):
+        cfg = self.cfg(loop=False, OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_MAX_HELD="2")
+        site = mock.Mock()
+        site.post.side_effect = [(200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}), (0, None)]
+        with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                "room": 100, "queued_all": 0, "free_slots": 100}}):
+            self.assertEqual(lane.run_claim(cfg, site, 1, stats()), "error")
+        self.assertEqual(site.post.call_args.args[0]["n"], 2)
+        self.assertEqual(lane.held_room(cfg), 0)
+        lane.HELD_CLAIMS.clear()
+        lane.HELD_CLAIMS[CLAIM] = {"seqs": {1, 2}, "reserved": 0, "until": time.time() + 3600}
+        site.post.side_effect = [(503, {}), (200, {"results": [{"seq": 1, "ok": True}]})]
+        lane.give_back(cfg, site, 1, CLAIM, self.files(2), [1, 2], {}, set(), stats(), "live")
+        self.assertEqual(lane.held_room(cfg), 0)
+        lane.give_back(cfg, site, 1, CLAIM, self.files(2), [1, 2], {}, set(), stats(), "live")
+        self.assertEqual(lane.held_room(cfg), 1)
+        with mock.patch.object(lane.time, "time", return_value=time.time() + 3700):
+            self.assertEqual(lane.held_room(cfg), 2)
+
+    def test_key_held_deadline_covers_every_lost_renewal_attempt(self):
+        self.cfg(loop=False, OMA_ACCEPT_LANE_KEYS="1")
+        site = lane.Site("https://site.invalid", "unused", stats())
+        now = [1000.0]
+        deadlines = []
+        lane.HELD_CLAIMS[CLAIM] = {"seqs": {1}, "reserved": 0, "until": 4600}
+
+        def send(*args, **kw):
+            deadlines.append(lane.HELD_CLAIMS[CLAIM]["until"])
+            now[0] += 60
+            raise OSError("synthetic lost response")
+
+        def pause(seconds, must):
+            now[0] += seconds
+            return True
+
+        with mock.patch.object(lane.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(site, "_token", return_value=TOKEN), \
+             mock.patch.object(lane.OPENER, "open", side_effect=send), \
+             mock.patch.object(lane, "pause", side_effect=pause):
+            self.assertEqual(site.post({"action": "renew", "claim": CLAIM}), (0, None))
+        self.assertEqual(deadlines, [4660, 4725, 4795])
+
     def test_unknown_cli_arguments_refused_without_echo(self):
         with mock.patch.object(lane, "config") as config:
             for args in (["--lop"], ["--loop=1"], ["--loop", "--loop"], [TOKEN]):
@@ -157,7 +416,7 @@ class FeederTests(unittest.TestCase):
             f = self.feeder()
             lane.FEEDER = f
             site.post.reset_mock()
-            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 10}}):
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 10, "queued_all": 0, "free_slots": 10}}):
                 self.assertEqual(lane.run_claim(f.cfg, site, 1, stats()), "idle")
             site.post.assert_not_called()
             now[0] += 10
@@ -168,6 +427,7 @@ class FeederTests(unittest.TestCase):
             site.post.reset_mock()
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
             site.post.assert_not_called()
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
 
     def test_recovery_renewal_deadline_survives_repeated_restarts(self):
         now = [1000.0]
@@ -184,6 +444,7 @@ class FeederTests(unittest.TestCase):
                 self.assertEqual(f.pending()[CLAIM]["renew_until"], 1090)
                 actions = [c.args[0]["action"] for c in site.post.call_args_list]
                 self.assertEqual(actions.count("renew"), int(instant < 1090))
+                self.assertFalse(f.data["abandoned"]["claims"])  # Renewal cutoff is not a lapse.
                 f.close()
                 f = self.feeder()
             lane.FEEDER = f
@@ -191,6 +452,7 @@ class FeederTests(unittest.TestCase):
             site.post.reset_mock()
             self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
             site.post.assert_not_called()
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
         self.assertIn("renewal deadline reached", self.output.getvalue())
 
     def test_old_uncertain_journal_upgraded_once(self):
@@ -199,8 +461,632 @@ class FeederTests(unittest.TestCase):
         f = self.feeder(cfg)
         before = f.pending()
         self.assertGreater(before[CLAIM]["intent_until"], time.time() + 3600)
+        f.reconciled(CLAIM, [])
+        self.assertFalse(f.pending()[CLAIM]["settled"])
         f.close()
         self.assertEqual(self.feeder(cfg).pending(), before)
+
+    def test_unknown_receipts_survive_original_intent_expiry_and_restart(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            self.assertTrue(f.renew(CLAIM, recovery=True))  # Response lost.
+            until = f.pending()[CLAIM]["lease_until"]
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            self.assertLess(now[0], until)
+            lane.FEEDER = f
+            site = mock.Mock()
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            site.post.assert_not_called()  # Recovery budget exhausted, ids still unknown.
+            f.close()
+            f = self.feeder()
+            self.assertIn(CLAIM, f.pending())
+            self.assertFalse(f.data["abandoned"]["claims"])  # Full possible lease has not expired.
+            now[0] = until + 1
+            self.assertTrue(f.expired(CLAIM))
+            self.assertFalse(f.pending())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)  # Count once.
+
+    def test_unknown_receipts_discovered_and_released_after_original_intent(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            f.renew(CLAIM)  # A lost renewal extended ownership beyond the original intent.
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": [7], "detail": [{"seq": 7}]}),
+                                     (200, {"results": [{"seq": 7, "ok": True}]})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(site.post.call_args_list[0].args[0],
+                             {"action": "renew", "claim": CLAIM, "detail": True})
+            released = site.post.call_args_list[1].args[0]
+            self.assertEqual((released["action"], released["results"][0]["seq"],
+                              released["results"][0]["outcome"]), ("report", 7, "defer"))
+            self.assertFalse(f.data["abandoned"]["claims"])
+            self.assertFalse(f.pending()[CLAIM]["reply_received"])
+            self.assertFalse(f.pending()[CLAIM]["settled"])
+            self.assertEqual(f.pending()[CLAIM]["intent_until"], 0)
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+            f.released(CLAIM, [7])  # Late/repeated acknowledgements cannot un-count it.
+            f.close()
+            f = self.feeder()
+            self.assertFalse(f.pending())
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+
+    def test_empty_discovery_after_original_intent_retains_abandonment_risk(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 60
+            f.renew(CLAIM)
+            now[0] = f.pending()[CLAIM]["intent_until"] + 1
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.return_value = 200, {"held": [], "detail": []}
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertFalse(f.pending()[CLAIM]["settled"])
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_empty_recovery_never_settles_regardless_of_timing(self):
+        for delay, response_delay in ((60, 0), (3479, 180), (3480, 0), (3599, 0), (3601, 0)):
+            with self.subTest(delay=delay), tempfile.TemporaryDirectory(dir=self.directory) as directory, \
+                 mock.patch.object(F.time, "time") as clock:
+                now = [1000.0]
+                clock.side_effect = lambda: now[0]
+                cfg = configure(directory, loop=True)
+                f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [], uncertain=True)
+                f.close()
+                now[0] += delay
+                f = self.feeder(cfg)
+                lane.FEEDER = f
+
+                def post(*args, **kw):
+                    now[0] += response_delay
+                    return 200, {"held": [], "detail": []}
+
+                site = mock.Mock()
+                site.post.side_effect = post
+                self.assertFalse(lane.recover_claims(cfg, site, stats()))
+                self.assertFalse(f.pending()[CLAIM]["settled"])
+                f.close()
+                f = self.feeder(cfg)
+                now[0] = f.pending()[CLAIM]["lease_until"] + 1
+                self.assertTrue(f.expired(CLAIM))
+                self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_late_empty_keeps_known_receipts_until_explicit_release(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] += 30
+            f.remember(CLAIM, "live", [7])
+            f.reconciled(CLAIM, [])  # Even an early empty reply cannot erase known files.
+            self.assertEqual(f.pending()[CLAIM]["seqs"], [7])
+            now[0] = 4601
+            f.renew(CLAIM)
+            f.reconciled(CLAIM, [])
+            self.assertEqual(f.pending()[CLAIM]["seqs"], [7])
+            f.released(CLAIM, [7])
+            self.assertFalse(f.pending())
+            self.assertFalse(f.data["abandoned"]["claims"])
+
+    def test_legacy_empty_confirmation_cannot_settle_on_upgrade(self):
+        for with_started in (False, True):
+            with self.subTest(with_started=with_started), tempfile.TemporaryDirectory(dir=self.directory) as directory, \
+                 mock.patch.object(F.time, "time") as clock:
+                now = [1000.0]
+                clock.side_effect = lambda: now[0]
+                cfg = configure(directory, loop=True)
+                f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [], uncertain=True)
+                now[0] += 60
+                f.renew(CLAIM)
+                f.close()
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                row = saved["pending"][CLAIM]
+                del row["settled"]
+                del row["reply_received"]
+                row["confirmed"] = True  # An old early-empty reply is ambiguous.
+                if with_started:
+                    row["claim_started"] = 1000
+                F.atomic_json(cfg.feeder_state, saved)
+                f = self.feeder(cfg)
+                self.assertFalse(f.pending()[CLAIM]["settled"])
+                self.assertNotIn("claim_started", f.pending()[CLAIM])
+                f.reconciled(CLAIM, [])
+                f.close()
+                f = self.feeder(cfg)
+                now[0] = f.pending()[CLAIM]["lease_until"]
+                self.assertTrue(f.expired(CLAIM))
+                self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_partial_discovery_cannot_erase_unacknowledged_files(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [1, 2])
+            f.reconciled(CLAIM, [2, 3])
+            f.released(CLAIM, [2, 3])
+            self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+            self.assertFalse(f.pending()[CLAIM]["settled"])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_empty_discovery_preserves_acknowledged_settlement(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [7])
+            batch = {"id": "fixture", "commit": "a" * 40, "seqs": [7], "lease": 600,
+                     "try_timeout": 60, "order_last": True, "counted": True}
+            f.batch(CLAIM, batch)  # Keep the settled journal for restart/empty-discovery checks.
+            f.released(CLAIM, [7])
+            f.reconciled(CLAIM, [])
+            self.assertTrue(f.pending()[CLAIM]["settled"])
+            f.close()
+            f = self.feeder()
+            self.assertTrue(f.pending()[CLAIM]["reply_received"])
+            f.batch(CLAIM, None)
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertFalse(f.data["abandoned"]["claims"])
+
+    def test_empty_discovery_retries_known_files_without_settling_failed_release(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [7])
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": []}), (503, {})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            report = site.post.call_args_list[1].args[0]
+            self.assertEqual((report["action"], report["results"][0]["seq"]), ("report", 7))
+            self.assertFalse(f.pending()[CLAIM]["settled"])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_lost_claim_release_after_renewal_cutoff_and_restart_still_counts(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            lane.FEEDER = f
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": [7]}), (503, {})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            now[0] += f.cfg.recovery_budget + 1
+            f.close()
+            f = self.feeder()
+            lane.FEEDER = f
+            site.post.reset_mock()
+            site.post.side_effect = [(200, {"results": [{"seq": 7, "ok": True}]})]
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["report"])
+            self.assertFalse(f.data["abandoned"]["claims"])
+            f.close()
+            f = self.feeder()
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_partial_release_counts_only_when_remaining_receipts_expire(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [1, 2])
+            f.renew(CLAIM, recovery=True)
+            now[0] += f.cfg.recovery_budget + 1
+            self.assertFalse(f.renew(CLAIM, recovery=True))
+            f.released(CLAIM, [1])
+            self.assertFalse(f.data["abandoned"]["claims"])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            self.assertTrue(f.expired(CLAIM))
+            self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+
+    def assert_benign_claim_recovery(self, response, assigned=False):
+        cfg = self.cfg()
+        lane.FEEDER_LIB = F
+        now = [1000.0]
+        state = {"claims": 0, "reports": 0, "held": set(), "until": 0, "lapses": 0, "waits": 0}
+
+        def post(body, **kw):
+            action = body["action"]
+            if action == "main_state":
+                return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+            if action == "claim":
+                self.assertFalse(state["held"])
+                state["claims"] += 1
+                if state["claims"] == 3:
+                    lane.STOP.set()
+                    return 200, {"files": [], "claimState": "empty"}
+                if assigned:
+                    state.update(held={7}, until=now[0] + F.SITE_LEASE)
+                return response
+            if action == "renew":
+                self.assertTrue(body["detail"])
+                if state["held"]:
+                    state["until"] = now[0] + F.SITE_LEASE
+                return 200, {"held": sorted(state["held"])}
+            self.assertEqual(action, "report")
+            self.assertEqual([(r["seq"], r["outcome"]) for r in body["results"]], [(7, "defer")])
+            state["reports"] += 1
+            state["held"].clear()
+            return 200, {"results": [{"seq": 7, "ok": True}]}
+
+        def wait(feeder, seconds, **kw):
+            if feeder.stopping():
+                return False
+            state["waits"] += 1
+            self.assertLess(state["waits"], 200, "benign recovery stalled")
+            now[0] += seconds
+            if state["held"] and now[0] > state["until"]:
+                state["lapses"] += 1
+                state["held"].clear()
+            return True
+
+        site = mock.Mock()
+        site.post.side_effect = post
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                 "running": 0, "workers": 1, "room": 1, "queued_all": 0, "free_slots": 1}}), \
+             mock.patch.object(F.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(F.Feeder, "wait", wait):
+            for expected in (3, 3, 3):
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), expected)
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                now[0] += 60
+            self.assertEqual((state["claims"], state["lapses"]), (2, 0))
+            self.assertTrue(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 2)
+            # Lost claim replies count even after acknowledged deferrals, but never latch.
+            resumes = min(saved["abandoned"]["claims"].values()) + F.ABANDON_WINDOW
+            for instant, expected in ((resumes - 1, 3), (resumes, 0)):
+                now[0] = instant
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), expected)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertFalse(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 1)
+        self.assertFalse(saved["pending"])
+        self.assertEqual((state["claims"], state["lapses"], state["reports"]), (3, 0, 2 if assigned else 0))
+
+    def test_main_two_benign_503_claims_block_only_until_window_expires(self):
+        self.assert_benign_claim_recovery((503, {}))
+
+    def test_main_two_unconfirmed_claims_block_only_until_window_expires(self):
+        self.assert_benign_claim_recovery((200, {"files": [], "claimState": "unconfirmed", "unserved": 1}))
+
+    def test_main_two_lost_claims_cleanly_deferred_still_block(self):
+        self.assert_benign_claim_recovery((0, None), assigned=True)
+
+    def test_abandonment_write_failure_retains_journal_for_counted_replay(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            f.remember(CLAIM, "live", [], uncertain=True)
+            now[0] = f.pending()[CLAIM]["lease_until"] + 1
+            with mock.patch.object(F.os, "replace", side_effect=OSError("synthetic interruption")), \
+                 self.assertRaises(OSError):
+                f.expired(CLAIM)
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            self.assertIn(CLAIM, saved["pending"])
+            self.assertFalse(saved["abandoned"]["claims"])
+            f.close()
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertTrue(f.expired(CLAIM))
+            f.close()
+            f = self.feeder()
+            self.assertFalse(f.pending())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+
+    def test_abandonment_rolling_window_and_operator_clear(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            for index in range(3):
+                claim = CLAIM[:-8] + f"{index:08x}"
+                f.remember(claim, "live", [1])
+                now[0] = f.pending()[claim]["lease_until"] + 1
+                self.assertTrue(f.expired(claim))
+                self.assertEqual(f.blocked(), index == 2)
+                if index == 0:
+                    now[0] += F.ABANDON_WINDOW + 1
+            f.finish(clean=True)
+            f.close()
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertTrue(f.blocked())
+            with self.assertRaises(F.Stopped):
+                f.remember(CLAIM, "live", [], uncertain=True)
+            # Unblock as soon as only one timestamp remains, in-process and on disk.
+            first, second = sorted(f.data["abandoned"]["claims"].values())
+            pause = first + F.ABANDON_WINDOW - second
+            self.assertEqual(pause, F.ABANDON_WINDOW - (F.SITE_LEASE + F.SITE_TIMEOUT + 1))
+            now[0] = first + F.ABANDON_WINDOW - 1
+            self.assertTrue(f.blocked())
+            now[0] += 1
+            self.assertFalse(f.blocked())
+            self.assertEqual(len(f.data["abandoned"]["claims"]), 1)
+            f.close()
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+            f.remember(CLAIM, "live", [1])
+            now[0] = f.pending()[CLAIM]["lease_until"]
+            f.expired(CLAIM)
+            self.assertTrue(f.blocked())
+            f.close()
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            saved["abandoned"] = {"claims": {}, "blocked": False}  # Documented operator reset.
+            F.atomic_json(f.cfg.feeder_state, saved)
+            lane.STOP.clear()
+            f = self.feeder()
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+
+    def test_abandonment_state_validation(self):
+        f = self.feeder()
+        saved, cfg = f.data.copy(), f.cfg
+        f.close()
+        for value in ({}, {"claims": [], "blocked": False}, {"claims": {}, "blocked": 1},
+                      {"claims": {CLAIM: float("nan")}, "blocked": False},
+                      {"claims": {"invalid": 1000}, "blocked": False}):
+            Path(cfg.feeder_state).write_text(json.dumps({**saved, "abandoned": value}))
+            with self.assertRaises(ValueError):
+                self.feeder(cfg)
+
+    def test_round1_pending_marks_are_recovered_without_blocking(self):
+        now = [1000.0]
+        with mock.patch.object(F.time, "time", side_effect=lambda: now[0]):
+            f = self.feeder()
+            claims = [CLAIM[:-8] + f"{n:08x}" for n in (1, 2)]
+            for claim in claims:
+                f.remember(claim, "live", [], uncertain=True)
+                f.reconciled(claim, [7])
+                f.renew(claim, recovery=True)
+            f.close()
+            saved = json.loads(Path(f.cfg.feeder_state).read_text())
+            for row in saved["pending"].values():
+                del row["settled"]  # Round-1 schema counted at the renewal cutoff.
+                del row["reply_received"]
+            now[0] += f.cfg.recovery_budget + 1
+            saved["abandoned"] = {"claims": {claim: now[0] for claim in claims}, "blocked": True}
+            F.atomic_json(f.cfg.feeder_state, saved)
+            f = self.feeder()
+            lane.FEEDER = f
+            self.assertFalse(f.blocked())
+            self.assertFalse(lane.STOP.is_set())
+            site = mock.Mock()
+            site.post.return_value = 200, {"results": [{"seq": 7, "ok": True}]}
+            self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["report", "report"])
+            f.close()
+            f = self.feeder()
+            lane.FEEDER = f
+            now[0] = max(row["lease_until"] for row in f.pending().values()) + 1
+            self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(f.data["abandoned"], {"claims": {claim: now[0] - 1 for claim in claims}, "blocked": True})
+
+    def test_pending_settlement_state_validation(self):
+        f = self.feeder()
+        f.remember(CLAIM, "live", [], uncertain=True)
+        f.close()
+        saved = json.loads(Path(f.cfg.feeder_state).read_text())
+        for changes in ({"settled": 1}, {"reply_received": 1}, {"settled": True}):
+            with self.subTest(changes=changes):
+                saved["pending"][CLAIM].update(settled=False, reply_received=False)
+                saved["pending"][CLAIM].update(changes)
+                F.atomic_json(f.cfg.feeder_state, saved)
+                with self.assertRaises(ValueError):
+                    self.feeder()
+
+    def test_discovery_settlement_journal_cannot_prove_claim_reply_on_upgrade(self):
+        for intent_cleared in (False, True):
+            with self.subTest(intent_cleared=intent_cleared), tempfile.TemporaryDirectory(dir=self.directory) as directory, \
+                 mock.patch.object(F.time, "time") as clock:
+                now = [1000.0]
+                clock.side_effect = lambda: now[0]
+                cfg = configure(directory, loop=True)
+                f = self.feeder(cfg)
+                f.remember(CLAIM, "live", [], uncertain=True)
+                f.close()
+                saved = json.loads(Path(cfg.feeder_state).read_text())
+                row = saved["pending"][CLAIM]
+                del row["reply_received"]
+                row["settled"] = True  # Old releases could falsely settle a discovery snapshot.
+                if intent_cleared:
+                    row.update(intent_until=0, reserved=0)
+                F.atomic_json(cfg.feeder_state, saved)
+                f = self.feeder(cfg)
+                self.assertFalse(f.pending()[CLAIM]["reply_received"])
+                self.assertFalse(f.pending()[CLAIM]["settled"])
+                for seq in (7, 8):
+                    f.reconciled(CLAIM, [seq])
+                    f.released(CLAIM, [seq])
+                    f.reconciled(CLAIM, [])
+                    self.assertFalse(f.pending()[CLAIM]["settled"])
+                    f.close()
+                    f = self.feeder(cfg)
+                now[0] = f.pending()[CLAIM]["lease_until"]
+                self.assertTrue(f.expired(CLAIM))
+                f.released(CLAIM, [7, 8])
+                f.close()
+                f = self.feeder(cfg)
+                self.assertFalse(f.pending())
+                self.assertEqual(f.data["abandoned"]["claims"], {CLAIM: now[0]})
+
+    def test_repeated_crashes_with_lost_claim_and_renew_responses_stop_before_four_lapses(self):
+        self.assert_crashes_stop_before_four_lapses(delayed_restart=False)
+
+    def test_claim_reply_crash_restart_at_3601_seconds_stops_before_four_lapses(self):
+        self.assert_crashes_stop_before_four_lapses(delayed_restart=True)
+
+    def test_early_empty_then_late_assignment_and_lost_renew_stops_at_two_lapses(self):
+        self.assert_crashes_stop_before_four_lapses(delayed_restart=False, late_assignment=True)
+
+    def test_helper_release_then_late_target_assignment_and_lost_renew_stops_at_two_lapses(self):
+        self.assert_crashes_stop_before_four_lapses(delayed_restart=False, partial_discovery=True)
+
+    def assert_crashes_stop_before_four_lapses(self, delayed_restart, late_assignment=False, partial_discovery=False):
+        cfg = self.cfg(ACCEPT_LANE_STATUS_FILE=str(self.directory / "status.json"))
+        lane.FEEDER_LIB = F
+        now = [1000.0]
+        state = {"claim": None, "until": 0, "claims": 0, "lapses": 0, "reports": 0, "healthy": False,
+                 "assignment": None, "started": 0, "empty_replies": 0, "late_assignments": 0, "lost_renews": 0,
+                 "helper": None, "helper_reports": 0, "helper_lapses": 0}
+
+        def sweep():
+            if state["assignment"] and now[0] >= state["started"] + 70:
+                state["claim"], state["assignment"] = state["assignment"], None
+                state["until"] = state["started"] + F.SITE_LEASE
+                state["late_assignments"] += 1  # Original request assigns at +70, after the +60 discovery.
+            if state["helper"] and now[0] > state["until"]:
+                state["helper_lapses"] += 1
+                state["helper"] = None
+            if state["claim"] and now[0] > state["until"]:
+                state["lapses"] += 1
+                state["claim"] = None
+
+        def post(body, **kw):
+            sweep()
+            action = body["action"]
+            if action == "main_state":
+                return 200, {"state": {"commit": "a" * 40}, "acceptMode": "live"}
+            if action == "claim":
+                self.assertIsNone(state["claim"])
+                self.assertLess(state["lapses"], 4, "oldest receipt was quarantined")
+                if state["healthy"]:
+                    state["claims"] += 1
+                    lane.STOP.set()
+                    return 200, {"files": [], "claimState": "empty"}
+                # Reproduce two partial discoveries, then ordinary lost claims if admission incorrectly continues.
+                delayed = late_assignment or (partial_discovery and state["claims"] < 2)
+                state.update(claim=None if delayed else body["claim"], until=now[0] + F.SITE_LEASE,
+                             assignment=body["claim"] if delayed else None, started=now[0],
+                             helper=body["claim"] if partial_discovery and delayed else None,
+                             claims=state["claims"] + 1)
+                raise RuntimeError("crash after site assignment; response lost")
+            if action == "renew":
+                self.assertTrue(body["detail"])
+                if delayed_restart:
+                    self.assertIsNone(state["claim"])
+                    return 200, {"held": [], "detail": []}
+                if state["assignment"]:
+                    self.assertEqual(now[0] - state["started"], 60)
+                    if state["helper"]:
+                        state["until"] = now[0] + F.SITE_LEASE
+                        return 200, {"held": [7], "detail": [{"seq": 7}]}
+                    state["empty_replies"] += 1
+                    return 200, {"held": [], "detail": []}
+                if state["claim"] == body["claim"]:
+                    state["until"] = now[0] + F.SITE_LEASE
+                if late_assignment or (partial_discovery and state["claims"] <= 2):
+                    self.assertEqual(now[0] - state["started"], 120)
+                    state["lost_renews"] += 1
+                raise RuntimeError("crash after site renewal; response lost")
+            if action == "report" and partial_discovery:
+                self.assertEqual(now[0] - state["started"], 60)
+                self.assertEqual(state["helper"], body["claim"])
+                self.assertIsNone(state["claim"])  # Target has not been assigned yet.
+                self.assertEqual([(r["seq"], r["outcome"]) for r in body["results"]], [(7, "defer")])
+                state["helper"] = None
+                state["helper_reports"] += 1
+                return 200, {"results": [{"seq": 7, "ok": True}]}
+            state["reports"] += 1
+            raise AssertionError("receipt ids were never received")
+
+        def wait(feeder, seconds, **kw):
+            if feeder.stopping():
+                return False
+            if feeder.pending() and not delayed_restart:
+                raise RuntimeError("crash during recovery wait")
+            now[0] += seconds  # Let the real admission backoff run to completion.
+            sweep()
+            return True
+
+        site = mock.Mock()
+        site.post.side_effect = post
+        with mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
+             mock.patch.object(lane, "config", return_value=cfg), \
+             mock.patch.object(lane, "Site", return_value=site), \
+             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {
+                 "running": 0, "workers": 1, "room": 1, "queued_all": 0, "free_slots": 1}}), \
+             mock.patch.object(F.time, "time", side_effect=lambda: now[0]), \
+             mock.patch.object(F.Feeder, "wait", wait):
+            for restart in range(300):
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                code = lane.main(["--loop"])
+                self.assertEqual(code, 3)
+                if partial_discovery:
+                    self.assertLess(state["lapses"], 4, "target reached four-lapse quarantine")
+                else:
+                    self.assertLessEqual(state["lapses"], 2)
+                if json.loads(Path(cfg.feeder_state).read_text())["abandoned"]["blocked"]:
+                    break
+                now[0] += 3601 if delayed_restart else 60  # Same on-disk journal across restarts.
+                sweep()
+            else:
+                self.fail("crash loop never stopped at the abandonment cap")
+            if not delayed_restart:
+                self.assertGreater(restart, 4)
+            self.assertEqual(state["claims"], 2)
+            self.assertEqual(state["reports"], 0)
+            if late_assignment:
+                self.assertEqual((state["empty_replies"], state["late_assignments"], state["lost_renews"]), (2, 2, 2))
+            if partial_discovery:
+                self.assertEqual((state["helper_reports"], state["late_assignments"], state["lost_renews"]), (2, 2, 2))
+                self.assertEqual(state["helper_lapses"], 0)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertTrue(saved["abandoned"]["blocked"])
+            self.assertEqual(len(saved["abandoned"]["claims"]), 2)
+            # Automatic restarts cannot admit more claims while the cap is active.
+            for advance in (60, F.SITE_LEASE + F.SITE_TIMEOUT):
+                now[0] += advance
+                sweep()
+                lane.STOP.clear()
+                lane.STOP_AT["t"] = None
+                lane.EXIT["code"] = 0
+                self.assertEqual(lane.main(["--loop"]), 3)
+            self.assertEqual((state["claims"], state["lapses"], state["reports"]), (2, 2, 0))
+            self.assertEqual(json.loads(Path(cfg.heartbeat_file).read_text())["state"], "blocked")
+            status = json.loads(Path(cfg.status_file).read_text())
+            self.assertEqual((status["state"], status["abandoned_claims"]), ("blocked", 2))
+            now[0] += F.ABANDON_WINDOW + 1
+            state["healthy"] = True
+            lane.STOP.clear()
+            lane.STOP_AT["t"] = None
+            lane.EXIT["code"] = 0
+            self.assertEqual(lane.main(["--loop"]), 0)
+            saved = json.loads(Path(cfg.feeder_state).read_text())
+            self.assertEqual(saved["abandoned"], {"claims": {}, "blocked": False})
+            self.assertEqual((state["claims"], state["lapses"]), (3, 2))
+        self.assertIn("CRITICAL feeder", self.output.getvalue())
 
     def test_concurrent_gateway_poll_does_not_block_renew_or_cancel(self):
         f = self.feeder()
@@ -483,7 +1369,7 @@ class FeederTests(unittest.TestCase):
                 entered.set()
                 unblock.wait(3)
                 return "busy"
-            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 2}}), \
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 2, "queued_all": 0, "free_slots": 2}}), \
                  mock.patch.object(lane, "check_claim", side_effect=check):
                 slow = threading.Thread(target=lambda: outcomes.append(lane.run_claim(cfg, site, 1, stats())))
                 slow.start()
@@ -533,7 +1419,7 @@ class FeederTests(unittest.TestCase):
                     if path == "/v1/capacity":
                         if phase == "capacity":
                             block()
-                        return 200, b'{"room":10}', {}
+                        return 200, b'{"room":10,"queued_all":0,"free_slots":10}', {}
                     if path == "/v1/health":
                         return 200, b'{}', {}
                     if path == "/v1/batches":
@@ -593,7 +1479,7 @@ class FeederTests(unittest.TestCase):
             if path == "/v1/capacity":
                 with lane.RESERVATION_LOCK:
                     lane.RESERVED_ROOM.pop(2)
-            return {"status": 200, "body": {"room": 2}}
+            return {"status": 200, "body": {"room": 2, "queued_all": 0, "free_slots": 2}}
 
         with mock.patch.object(lane, "gateway_call", side_effect=gateway):
             self.assertEqual(lane.run_claim(cfg, site, 1, stats()), "idle")
@@ -1125,7 +2011,7 @@ class FeederTests(unittest.TestCase):
              mock.patch.object(lane, "recover_claims", return_value=False) as recover, \
              mock.patch.object(F.Feeder, "wait", wait):
             self.assertEqual(lane.main(["--loop"]), 3)
-        recover.assert_called_once()
+        self.assertEqual(recover.call_count, 2)  # Startup, then the bounded exit cleanup pass.
         self.assertEqual(len(waits), 1)
         self.assertGreater(waits[0], 299)
 
@@ -1168,21 +2054,23 @@ class FeederTests(unittest.TestCase):
 
     def test_key_mode_defaults_without_loop(self):
         cfg = self.cfg(loop=False, OMA_ACCEPT_LANE_KEYS="1")
-        self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (4, False, False))
+        self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (4, True, True))
         self.assertFalse(cfg.loop)
         self.assertIsNone(lane.FEEDER)
 
     def test_key_mode_defaults_with_loop(self):
         cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1")
-        self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (4, False, False))
+        self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (4, True, True))
 
     def test_explicit_settings(self):
-        cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_INFLIGHT="7",
-                       OMA_ACCEPT_LANE_IDLE_ONLY="1", OMA_ACCEPT_LANE_ORDER="last")
-        self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (7, True, True))
+        for loop in (False, True):
+            cfg = self.cfg(loop=loop, OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_INFLIGHT="7",
+                           OMA_ACCEPT_LANE_IDLE_ONLY="0", OMA_ACCEPT_LANE_ORDER="normal")
+            self.assertEqual((cfg.inflight, cfg.idle_only, cfg.order_last), (7, False, False))
 
     def test_new_settings_require_opt_in(self):
         self.assertIsNone(configure(self.directory, OMA_ACCEPT_LANE_INFLIGHT="4"))
+        self.assertIsNone(configure(self.directory, OMA_ACCEPT_LANE_MAX_HELD="800"))
 
     def test_opt_in_honors_existing_conservative_settings(self):
         cfg = self.cfg(OMA_ACCEPT_LANE_KEYS="1", ACCEPT_LANE_INFLIGHT="1", ACCEPT_LANE_IDLE_ONLY="1")
@@ -1199,6 +2087,7 @@ class FeederTests(unittest.TestCase):
     def test_setting_validation_never_clamps_or_echoes_values(self):
         invalid = {
             "OMA_ACCEPT_LANE_INFLIGHT": ("", "0", "33", "-1", "1.5", " 4", TOKEN),
+            "OMA_ACCEPT_LANE_MAX_HELD": ("", "0", "5001", "-1", "1.5", " 800", TOKEN),
             "OMA_ACCEPT_LANE_KEYS": ("", "true", "2", TOKEN),
             "OMA_ACCEPT_LANE_IDLE_ONLY": ("", "-1", "2", "yes", TOKEN),
             "OMA_ACCEPT_LANE_ORDER": ("", "first", "LAST", TOKEN),
@@ -1469,7 +2358,7 @@ class FeederTests(unittest.TestCase):
         self.assertEqual(len(site.post.call_args.args[0]["results"]), 2)
         self.assertFalse(f.pending())
 
-    def test_persisted_claim_recovery_releases_only_held_receipts(self):
+    def test_persisted_claim_recovery_retains_unacknowledged_receipts(self):
         f = self.feeder()
         f.remember(CLAIM, "live", [1, 2])
         f.close()
@@ -1477,8 +2366,15 @@ class FeederTests(unittest.TestCase):
         lane.FEEDER = f
         site = mock.Mock()
         site.post.side_effect = [(200, {"held": [2]}), (200, {"results": [{"seq": 2, "ok": True}]})]
+        self.assertFalse(lane.recover_claims(f.cfg, site, stats()))
+        self.assertEqual([x["seq"] for x in site.post.call_args.args[0]["results"]], [1, 2])
+        self.assertEqual(f.pending()[CLAIM]["seqs"], [1])
+        f.close()
+        f = self.feeder()
+        lane.FEEDER = f
+        site.post.side_effect = [(200, {"held": []}), (200, {"results": [{"seq": 1, "ok": True}]})]
         self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
-        self.assertEqual([x["seq"] for x in site.post.call_args.args[0]["results"]], [2])
+        self.assertEqual([x["seq"] for x in site.post.call_args.args[0]["results"]], [1])
         self.assertFalse(f.pending())
 
     def test_lost_claim_response_recovered_from_intent(self):
@@ -1535,7 +2431,7 @@ class FeederTests(unittest.TestCase):
         with mock.patch.object(lane, "config", return_value=cfg), \
              mock.patch.dict(os.environ, {"ACCEPT_LANE_ENABLED": "1"}), \
              mock.patch.object(lane, "Site", return_value=site), \
-             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 10}}), \
+             mock.patch.object(lane, "gateway_call", return_value={"status": 200, "body": {"room": 10, "queued_all": 0, "free_slots": 10}}), \
              mock.patch.object(lane, "check_claim", side_effect=check), \
              mock.patch.object(lane.FEEDER_LIB.Feeder, "wait", lambda f, s, must=False: True if s == 5 else real_wait(f, s, must)):
             self.assertEqual(lane.main(["--loop"]), 0)
@@ -1576,9 +2472,10 @@ class FeederTests(unittest.TestCase):
 
         self.assertEqual(run(baseline), run(lane))
 
-    def test_order_normal_omits_field_legacy_keeps_order_last(self):
-        for key_mode in ("0", "1"):
-            cfg = self.cfg(loop=False, OMA_ACCEPT_LANE_KEYS=key_mode)
+    def test_order_defaults_last_and_explicit_normal_omits_field(self):
+        for key_mode, order in (("0", None), ("1", None), ("1", "normal")):
+            cfg = self.cfg(loop=False, OMA_ACCEPT_LANE_KEYS=key_mode,
+                           **({"OMA_ACCEPT_LANE_ORDER": order} if order else {}))
             sent = []
 
             def gateway(method, path, payload=None, **kw):
@@ -1592,7 +2489,7 @@ class FeederTests(unittest.TestCase):
             files = [{"seq": 1, "path": "proofs/fixture.lean", "content": "fixture", "gitBlob": lane.git_blob(b"fixture")}]
             with mock.patch.object(lane, "gateway_call", side_effect=gateway):
                 lane.check_claim(cfg, site, 1, CLAIM, "a" * 40, files, stats(), "live")
-            if key_mode == "1":
+            if order == "normal":
                 self.assertNotIn("order", sent[0]["files"][0])
             else:
                 self.assertEqual(sent[0]["files"][0]["order"], lane.ORDER_LAST)
@@ -1613,14 +2510,29 @@ class FeederTests(unittest.TestCase):
         if mechanism == "stop":
             (self.directory / "STOP").touch()
         else:
-            proc.send_signal(signal.SIGTERM)
+            proc.send_signal(signal.SIGKILL if mechanism == "kill" else signal.SIGTERM)
         stdout, stderr = proc.communicate(timeout=8)
-        self.assertEqual(proc.returncode, 3 if mechanism == "limited" else 0, stderr)
+        self.assertEqual(proc.returncode, -signal.SIGKILL if mechanism == "kill" else 3 if mechanism == "limited" else 0, stderr)
         self.assertNotIn(TOKEN, stdout + stderr)
         self.assertNotIn(SECRET, stdout + stderr)
         records = [json.loads(s) for s in (self.directory / "calls.jsonl").read_text().splitlines()]
         actions = [r["action"] for r in records]
         self.assertEqual(actions.count("claim"), 1)
+        if mechanism == "kill":
+            self.assertNotIn("cancel", actions)
+            self.assertNotIn("report", actions)
+            f = self.feeder(self.cfg(OMA_ACCEPT_LANE_KEYS="1", OMA_ACCEPT_LANE_INFLIGHT="1"))
+            lane.FEEDER = f
+            self.assertEqual(f.data["restart"]["failures"], 1)
+            self.assertEqual(f.held_count(), 1)
+            site = mock.Mock()
+            site.post.side_effect = [(200, {"held": [1]}), (200, {"results": [{"seq": 1, "ok": True}]})]
+            with mock.patch.object(lane, "gateway_call", return_value={"status": 204}) as gateway:
+                self.assertTrue(lane.recover_claims(f.cfg, site, stats()))
+            self.assertEqual(gateway.call_args.args[:2], ("DELETE", "/v1/batches/fixture"))
+            self.assertEqual([c.args[0]["action"] for c in site.post.call_args_list], ["renew", "report"])
+            self.assertGreater(f.restart_left(), 0)
+            return
         self.assertEqual(actions.count("report"), 1)
         self.assertLess(actions.index("cancel"), actions.index("report"))
         heartbeat = json.loads((self.directory / "heartbeat.json").read_text())
@@ -1637,6 +2549,9 @@ class FeederTests(unittest.TestCase):
 
     def test_sigterm_rate_limited_release_is_journaled_not_abandoned(self):
         self.child_stop("limited")
+
+    def test_sigkill_retains_journal_for_release_before_restart_backoff(self):
+        self.child_stop("kill")
 
 
 def child(directory, mechanism):
@@ -1666,7 +2581,7 @@ def child(directory, mechanism):
         if path == "/v1/health":
             return 200, b'{"running":0,"workers":4}', {}
         if path == "/v1/capacity":
-            return 200, b'{"room":4}', {}
+            return 200, b'{"room":4,"queued_all":0,"free_slots":4}', {}
         if method == "DELETE":
             record("cancel")
             return 204, b'{}', {}
