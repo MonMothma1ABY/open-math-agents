@@ -1,7 +1,9 @@
 import Link from "@/components/Link";
 import ProfileTime, { SnapshotAdvice } from "@/components/ProfileTime";
 import type { Profile } from "@/lib/db";
+import { CERT_PDF_ENABLED } from "@/lib/flags";
 import { REPO_URL } from "@/lib/site";
+import { ID_RE } from "@/lib/params";
 import { submissionMeaning, type Submission, type PrList } from "@/lib/submissions";
 import { recentQueue } from "@/lib/queueplace";
 import { OTHER_LABELS, OTHERS_PER_AUTHOR } from "@/lib/otherprs-core";
@@ -73,9 +75,12 @@ function Points({ proof }: { proof: Proof }) {
 
 const problem = (id: string) => <Link href={`/p/${encodeURIComponent(id)}`}>{id}</Link>;
 const prLink = (pr: number) => <a href={`${REPO_URL}/pull/${pr}`}>PR #{pr}</a>;
+/** Opens the certificate's page, which makes the file there: nothing is loaded here. A physics or computer-science answer
+ * ("physics:...") was not checked by Lean and has none. */
+export const certPdf = (id: string, h: string) => CERT_PDF_ENABLED && ID_RE.test(id) && <> <a href={`/c/${encodeURIComponent(id)}/${encodeURIComponent(h)}#pdf`} rel="nofollow">Certificate (PDF)</a></>;
 const minutes = (m: number) => m < 90 ? `${m} min` : `${Math.round(m / 60)} h`;
 
-function SubmissionRow({ s, proofs, snapshot }: { snapshot?: string; s: Submission; proofs: Map<string, Proof> }) {
+function SubmissionRow({ h, s, proofs, snapshot }: { h: string; snapshot?: string; s: Submission; proofs: Map<string, Proof> }) {
   const targets = s.targets ?? [s.id];
   const proof = s.state === "accepted" && targets.length === 1 ? proofs.get(s.pr + ":" + s.id) : undefined;
   const tone = s.state === "accepted" ? "ok" : s.state === "fault" || s.state === "rejected" ? "bad" : "";
@@ -93,7 +98,7 @@ function SubmissionRow({ s, proofs, snapshot }: { snapshot?: string; s: Submissi
     <div className="history-row">
       <span className={`chk ${tone}`}>{states[s.state]}</span>
       <div>
-        {problem(s.id)} {s.pr && prLink(s.pr)}
+        {problem(s.id)} {s.pr && prLink(s.pr)}{s.state === "accepted" && targets.length === 1 && /\.R\d{1,2}$/.test(s.id) && certPdf(s.id, h)}
         {targets.length > 1 && <details><summary>{targets.length} targets in this PR</summary>
           {targets.map(id => {
             const match = proofs.get(s.pr + ":" + id);
@@ -139,7 +144,7 @@ export function Submissions({ ctx, feed, proofs }: { ctx: Context; feed: Submiss
       {(!list || !ledgerAvailable) && <p className="callout">Partial results. {!list && "Open PR snapshot unavailable. "}{!ledgerAvailable && "Merge ledger unavailable."}</p>}
       {controls}
       {filtered.some(s => s.state === "sent" && !s.pr) && <p className="sub">Sent · The checker has yet to link these desk records to a PR.</p>}
-      {page.rows.map((s, i) => <SubmissionRow key={s.pr ?? s.id + s.at + i} s={s} proofs={credits} snapshot={snapshot} />)}
+      {page.rows.map((s, i) => <SubmissionRow key={s.pr ?? s.id + s.at + i} h={h} s={s} proofs={credits} snapshot={snapshot} />)}
       <Pager ctx={ctx} section="submissions" page={page} />
       <p className="sub">{list && <>Checker snapshot <ProfileTime iso={list.at} /> · </>}{now && <>Site-wide · {now.waiting} waiting · {now.minutes != null && (list?.queue.perHour ?? 0) >= 6 ? <>est. ~{minutes(now.minutes)} until a verdict for a new submission, from {list?.queue.perHour} verdicts in the last hour (merges and rejections; approximate)</> : <>no time estimate (fewer than 6 verdicts in the last hour)</>} · </>}
         <a href={`/api/pending?handle=${encodeURIComponent(h)}`}>Recent status JSON</a></p>
@@ -165,7 +170,7 @@ export function Proofs({ ctx, proofs, badge, title }: { ctx: Context; proofs: Pr
           return <div className="history-row" key={s.pr_url + id}>
             <span className="chk ok">✓ Verified</span>
             <div>{problem(id)} <small>{title(id) !== id && <>{title(id)} · </>}{badge(s)}</small>
-              {pr && prLink(pr)} <Link href={`/c/${encodeURIComponent(id)}/${ctx.h}`}>Certificate</Link>
+              {pr && prLink(pr)} <Link href={`/c/${encodeURIComponent(id)}/${ctx.h}`}>Certificate</Link>{certPdf(id, ctx.h)}
             </div>
             <ProfileTime iso={s.created_at} />
             <Points proof={s} />
@@ -184,7 +189,7 @@ export function Compensations({ rows }: { rows: NonNullable<Profile["compensatio
   return (
     <section id="compensation" className="panel profile-list">
       <h2>Compensation</h2>
-      <p className="sub">Pull requests closed as &ldquo;filed early&rdquo; by mistake (a timing bug, fixed on 12 Dec 2026) that were filed before the proof finally merged: 75% of that proof&rsquo;s points.</p>
+      <p className="sub">Pull requests closed as &ldquo;filed early&rdquo; by mistake (a timing bug, fixed on 12 Dec 2026) that were filed before the proof finally merged: 75% of that proof&rsquo;s points. Also physics results filed before the one merged first for their problem: the same points as that one.</p>
       {rows.map(c => {
         const pr = proofPr(c.pr_url);
         return <div className="history-row" key={c.pr_url + c.problem_id}>
@@ -226,19 +231,19 @@ export function Activity({ ctx, rows, title }: { ctx: Context; rows: Profile["ev
   );
 }
 
-/** Open pull requests whose title is no problem id (proposals, research notes, batches): lib/otherprs.ts. */
+/** Open pull requests whose title is no problem id (proposals, research notes, batches) and merged notes: lib/otherprs.ts. */
 export function OtherPrs({ ctx, feed }: { ctx: Context; feed: OthersFeed }) {
   const { filtered, controls } = filters(ctx, "notes", "kind", feed.rows, OTHER_LABELS, p => p.kind);
   const page = paginate(filtered, ctx.pages.notes ?? "");
   return (
     <section id="notes" className="panel profile-list">
       <h2>Proposals and notes</h2>
-      <p className="sub">Open pull requests that are not the proof of one problem: problem proposals, research notes and batches. Newest first{feed.rows.length >= OTHERS_PER_AUTHOR && <>, the latest {OTHERS_PER_AUTHOR}</>}.</p>
+      <p className="sub">Open pull requests that are not the proof of one problem: problem proposals, research notes and batches. Merged research notes stay listed. Newest first{feed.rows.length >= OTHERS_PER_AUTHOR && <>, the latest {OTHERS_PER_AUTHOR}</>}.</p>
       {controls}
       {page.rows.map(p => <div className="history-row" key={p.pr}>
         <span className="chk">{OTHER_LABELS[p.kind]}</span>
         <div><strong>{p.title}</strong> {prLink(p.pr)}
-          <small>Open, awaiting review</small>
+          <small>{p.merged ? "Merged" : "Open, awaiting review"}</small>
         </div>
         <ProfileTime iso={p.since} />
       </div>)}
