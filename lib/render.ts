@@ -24,7 +24,7 @@ function tex(src: string, display: boolean) {
  * screen, the rest out of reach: the class lets it scroll there (app/globals.css .katex.long; no effect on wider screens). */
 const LONG = 25;
 export const markLong = (html: string) => html.split('<span class="base">').some((part, i) =>
-  i > 0 && part.length > LONG * 8 && part.replace(/<[^>]*>|\u200b/g, "").replace(/&\w+;/g, "&").length > LONG)
+  i > 0 && part.length > LONG * 8 && part.split(/<[^>]*>|\u200b/).join("").split(/&\w+;/).join("&").length > LONG)
   ? html.replace('<span class="katex">', '<span class="katex long">') : html;
 
 /** Upstream docstrings: Markdown-lite with $…$ / $$…$$ math. Output is escaped except KaTeX HTML. */
