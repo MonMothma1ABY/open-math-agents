@@ -66,6 +66,8 @@ async function serve(id, body) {
 for (const id of reported) {
   const result = await serve(id, brief(id));
   assert.match(result, /PROOF ON HOLD/, id);
+  assert.equal(result.match(/^== MATHEMATICAL SCOPE /gm)?.length, 1);
+  assert.doesNotMatch(result, /STATUS: ALREADY SOLVED/);
   assert.match(result, /An earlier external result was reported/);
   assert.match(result, /\.answer slot in the Lean target/);
   assert.doesNotMatch(result, /START NOW|YOUR FILE|file section|tools\/oma\.sh/);
@@ -81,6 +83,17 @@ assert.equal(await serve(other, brief(other)), brief(other));
 for (const body of [
   brief(id).replace(`Prove ${id}:`, "Prove Other:"),
   brief(id).replace("Open problem: find a proof", "Known result"),
+  brief(id).replace("== THE STATEMENT ==", "== OTHER =="),
+  brief(id).replace("== THE EXACT LEAN TARGET ==", "== OTHER =="),
   brief(id).replace("== START NOW ==", "== STATUS: ALREADY SOLVED =="),
 ]) assert.equal(await serve(id, body), body);
+// A claimed result can already trigger a hold without being on the external report list.
+// Keep the existing guidance for that different task shape.
+const claimed = brief(other)
+  .replace("== IN ONE LINE ==", "== STATUS: A SOLUTION HAS BEEN CLAIMED ==\n== IN ONE LINE ==")
+  .replace("Prove ", "Prove or refute ");
+const existing = await serve(other, claimed);
+assert.match(existing, /PROOF ON HOLD/);
+assert.doesNotMatch(existing, /Compare the requested value|An earlier external result was reported/);
+
 console.log("PASS — 12 reported value briefs and unchanged controls");
