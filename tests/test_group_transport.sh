@@ -4,6 +4,7 @@ set -euo pipefail
 writer=$(cd "$(dirname "$0")/.." && pwd)/tools/git_merge.sh
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
+unset OMA_SLOT_BATCH_FASTPACK OMA_SLOT_BATCH_FASTPACK_MIN_MB
 export GIT_ALLOW_PROTOCOL=file GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 export GIT_AUTHOR_NAME=test GIT_AUTHOR_EMAIL=t@example.test GIT_COMMITTER_NAME=test GIT_COMMITTER_EMAIL=t@example.test
 cd "$fixture"
@@ -21,10 +22,15 @@ source <(sed -n '
   /^group_builder_enabled() {/,/^}/p
   /^slot_pin_matches() {/,/^}/p
   /^fetch_slot_batch() (/,/^)/p
+  /^late_refs_on() {/,/^}/p
+  /^late_refs() {/,/^}/p
   /^confirm_paced_refs() {/,/^}/p
   /^read_group() {/,/^}/p
   /^prefetch_growth_slots() {/,/^}/p
   /^prefetch_paced_batch() {/,/^}/p' "$writer")
+# A missing helper in the late-ref process substitution looks like an empty reply.
+declare -F late_refs_on late_refs >/dev/null
+THIN=0
 
 # The local origin advertises a changed head for request 2, even though its
 # original commit is pinned and available in the private worker.
@@ -38,7 +44,7 @@ for i in {1..9}; do
   heads[i]=$(git -C "$src" commit-tree "$tree" -m "trial $i")
   git -C "$src" update-ref "refs/oma/req/$i" "${heads[i]}"
   git -C "$origin" fetch -q "file://$src" "refs/oma/req/$i:refs/pull/$i/head"
-  printf '%s\t%s\tfile\tadd\t%s\tnote\t%s\n' "$i" "${heads[i]}" "$$" "$src" > "$Q/req/$i"
+  printf '%s\t%s\tfile\tadd\t%s\tnote\t%s\n' "$i" "${heads[i]}" "$$" "$src" > "$Q/req/$i.1.1"
 done
 git -C "$origin" update-ref refs/heads/main "${heads[1]}"
 git -C "$origin" update-ref refs/pull/2/head "${heads[1]}"
@@ -48,7 +54,7 @@ prepare_paced_prefix() { echo "${#REQS[@]}" >> prepared; }
 fetch_paced_refs() { echo "${2:-paced} ${group_refs[*]}" >> fetched; }
 timeout() { echo "$*" >> local_fetch; command timeout "$@"; }
 wave() {
-  local -a REQS=(1) group_refs=(refs/heads/main refs/pull/1/head)
+  local -a REQS=(1.1.1) group_refs=(refs/heads/main refs/pull/1/head)
   : > fetched; : > prepared; : > local_fetch
   prefetch_paced_batch "$(( $(date +%s) + $1 ))"
   [[ $(cat prepared) == $'1\n9' ]]
@@ -60,15 +66,21 @@ remote_growth() {
   [[ $(tail -1 fetched) == "paced-growth $(echo refs/pull/{2..9}/head)" ]]
 }
 wave 60
-[[ $(wc -l < fetched) -eq 1 && $(cat local_fetch) == *'fetch.unpackLimit=8'* ]]
+# FASTPACK is on by default: the sender skips the delta search and the leader keeps the pack
+[[ $(wc -l < fetched) -eq 1 && $(cat local_fetch) == *'fetch.unpackLimit=1'* ]]
 for i in {2..9}; do $G --no-lazy-fetch cat-file -e "${heads[i]}^{commit}"; done
 [[ ! -e $MYREPO/objects/info/alternates && -z $($G show-ref || :) ]]
-[[ ! -e "$Q/res/2" && -e "$Q/req/2" ]]
+[[ ! -e "$Q/res/2.1.1" && -e "$Q/req/2.1.1" ]]
 python3() { return 1; }  # Require the real ls-remote fallback.
 finish_group() { echo "$*" > deferred; }
 read_group snapshot
 confirm_paced_refs
-[[ $MAIN == "${heads[1]}" && ${REQS[*]} == '1 3 4 5 6 7 8 9' && $(cat deferred) == 'DEFER 2' ]]
+[[ $MAIN == "${heads[1]}" && $(cat deferred) == 'DEFER 2.1.1' ]]
+# The push uses the confirmed heads by request ID, not by PR number.
+expected_requests=(1.1.1 {3..9}.1.1)
+[[ ${REQS[*]} == "${expected_requests[*]}" && ${#confirmed[@]} == ${#expected_requests[@]} ]]
+for i in 1 {3..9}; do [[ ${confirmed[$i.1.1]:-} == "${heads[i]}" ]]; done
+( OMA_SLOT_BATCH_FASTPACK=0; wave 60; [[ $(cat local_fetch) == *'fetch.unpackLimit=8'* ]] )
 $G config pack.window 3
 wave 60
 [[ -s local_fetch && $(cat local_fetch) != *'fetch.unpackLimit'* ]]
@@ -107,7 +119,8 @@ $G config --unset pack.window
   }
   batch() {
     local expected=$2
-    fetch_slot_batch "${pins[@]:0:$1}"
+    # the old rule (FASTPACK off); FASTPACK itself is covered by test_git_merge_slot_batch.sh
+    OMA_SLOT_BATCH_FASTPACK=0 fetch_slot_batch "${pins[@]:0:$1}"
   }
   batch 7 plain
   for i in 8 11 12 24; do batch "$i" tuned; done
@@ -146,14 +159,23 @@ options() {
     printf 'r%s\tOK\t%s\n' "$i" "$TIP" >> gm_results
   done
   if [[ ${partial:-0} == 1 ]]; then echo partial >> gm_results; fi
+  if [[ ${rule:-0} == 1 ]]; then REQS+=(rx); printf 'rx\tRULE\talready on main\n' >> gm_results; fi
   source ./options
   [[ ${pack_opts[*]} == "$2" ]]
 }
-options 10 ''
+options 3 ''
+options 4 '-c pack.threads=1 -c pack.window=2'   # (one pack thread from 4 requests since 17 Dec; 11 before)
+options 10 '-c pack.threads=1 -c pack.window=2'
 options 11 '-c pack.threads=1 -c pack.window=2'
 options 17 '-c pack.threads=1 -c pack.window=2'
 options 36 '-c pack.threads=1 -c pack.window=1'
-cpus=2 options 36 ''
+cpus=2 options 36 '-c pack.threads=1 -c pack.window=1'   # (from 2 CPUs since 17 Dec; 4 before)
+cpus=1 options 36 ''
+rule=1 options 8 '-c pack.threads=1 -c pack.window=2'   # a partly successful group whose OK rows end at TIP
+rule=1 options 1 ''
+OMA_GROUP_PACK_MIN=11 options 10 ''
+OMA_GROUP_PACK_MIN=11 options 11 '-c pack.threads=1 -c pack.window=2'
+OMA_GROUP_PACK_MIN=x options 4 '-c pack.threads=1 -c pack.window=2'
 ordinary=0 options 36 ''
 retry=1 options 36 ''
 partial=1 options 36 ''
