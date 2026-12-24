@@ -5,9 +5,9 @@ export default defineConfig({
     name: "open-math-agents",
     entrypoint: "./worker/entry.ts",
     compatibilityDate: "2026-11-10",
-    // Custom domains (zones on this account). Kept here so a forced deploy never drops them. shipfastwith.me is the old
-    // address: a redirect rule on its zone sends every request to lefttosolve.com before it reaches the Worker.
-    domains: ["lefttosolve.com", "www.lefttosolve.com", "shipfastwith.me", "www.shipfastwith.me"],
+    // Custom domains (zones on this account). Kept here so a forced deploy never drops them. Only zones on this account:
+    // with any other, the deploy uploads the code and then fails ("Can't infer zone from route", code 10082, 24 Dec).
+    domains: ["lefttosolve.com", "www.lefttosolve.com"],
     // No open-math-agents.openmathagents.workers.dev address: requests there skip the lefttosolve.com zone's rules (WAF,
     // the per-IP rate limit on /api/submit and /api/queue: docs/site-submissions.md). Set here because a forced deploy
     // re-applies this file. (The deploy workflow's smoke test uses lefttosolve.com.)
@@ -48,6 +48,8 @@ export default defineConfig({
       // A signed-in person's own page (app/account/work and its file, app/account/export): "1" switches it on, and only while
       // login itself is on and 042 is applied. "0": both answer 404 and /account has no link to them.
       ACCOUNT_WORK: bindings.text("1"),
+      // "Sign out" in the header, on /account and on /account/work (lib/signout.ts, docs/auth-setup.md); "0": only "Log out" at the end of /account.
+      ACCOUNT_SIGNOUT: bindings.text("1"),
       SUPABASE_URL: bindings.text("https://fcuptmutkcstnaxmqsmg.supabase.co"),
       // Set with the secrets API, never in this file.
       SUPABASE_PUBLISHABLE_KEY: bindings.secret(),
@@ -58,13 +60,14 @@ export default defineConfig({
       CERT_SIGNING_KEY: bindings.secret(),
       // Optional, not declared here (login stays off without them; docs/auth-setup.md): SESSION_SECRET and
       // OAUTH_{GITHUB,GOOGLE,X,LINKEDIN}_CLIENT_{ID,SECRET}, set as Worker secrets (wrangler secret put), which a deploy keeps.
-      // Account emails (docs/account-mail.md), off: MAIL_ENABLED "1" allows confirmations and password resets, MAIL_ACCEPTED
+      // Account emails (docs/account-mail.md), on since 24 Dec 2026 (owner's go): MAIL_ENABLED "1" allows confirmations and password resets, MAIL_ACCEPTED
       // "1" also the "your proof is accepted" emails; MAIL_ENABLED "links" stops all sending but keeps the links of
       // messages already sent working (unsubscribe). MAIL_FROM must be on a domain set up in Cloudflare Email Sending. The
-      // binding EMAIL is added here once that domain exists (docs/account-mail.md): without it nothing can be sent.
+      // binding EMAIL can send from that one address only; without it nothing can be sent. To stop: MAIL_ENABLED "links".
       // MAIL_DAILY_MAX: messages in 24 hours, all together.
-      MAIL_ENABLED: bindings.text("0"),
-      MAIL_ACCEPTED: bindings.text("0"),
+      EMAIL: bindings.sendEmail({ allowedSenderAddresses: ["notifications@mail.lefttosolve.com"] }),
+      MAIL_ENABLED: bindings.text("1"),
+      MAIL_ACCEPTED: bindings.text("1"),
       MAIL_FROM: bindings.text("notifications@mail.lefttosolve.com"),
       MAIL_REPLY_TO: bindings.text(""),
       MAIL_DAILY_MAX: bindings.text("500"),
@@ -117,6 +120,10 @@ export default defineConfig({
       SUBMIT_BLOB_RECONCILE: bindings.text("1"),
       // The R2 bucket itself (created 17 Dec 2026, owner's go).
       BLOB_MIRROR: bindings.r2({ name: "lts-proof-bodies" }),
+      // The bots' status and queue history (lib/opsstatus.ts, docs/ops-status.md), from the cron above: "1" records one
+      // sample every five minutes for /live/status and /live/queue; "0": nothing is read or stored and both pages say so.
+      // Alerts are sent only when the Worker secret OPS_ALERT_WEBHOOK (a Discord webhook address) is set.
+      OPS_SAMPLES: bindings.text("1"),
       // Phase C1b merged-source trust (lib/mergedsource.ts, lib/mergedtrust.ts): "1" lets an authenticated credit copy
       // stand for GitHub's raw read, with a 1% audit. Off ("0") until the owner turns it on here: declared because the
       // hourly deploy (--force) replaces variables set in the dashboard. An audit's trip (DESK_KV
@@ -128,6 +135,10 @@ export default defineConfig({
       // behaviour, each on its own: DESK_FAIL_OPEN the desk, SUBMIT_FAIL_OPEN the door. Declared because the hourly
       // deploy (--force) replaces variables set in the dashboard.
       DESK_FAIL_OPEN: bindings.text("0"),
+      // The desk's choice puts last what a handle released in the last 7 days and what many handed back without progress
+      // (lib/norepeat.ts, 23 Dec 2026, owner's call). "0" turns it off; so does the DESK_KV key desk:norepeat-off:v1 (any
+      // value), which needs no deploy and outlives the hourly one.
+      DESK_NOREPEAT: bindings.text("1"),
       SUBMIT_FAIL_OPEN: bindings.text("0"),
       // Phase B bulk credit (app/api/verdict/batch, migration 034; step 2, 17 Dec, owner's go): "1" lets the batch and site
       // lanes send their verdicts in bulk. "0" turns it off; the lanes then send them one by one. Declared here because the
