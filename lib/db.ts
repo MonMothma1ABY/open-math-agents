@@ -1210,22 +1210,20 @@ export async function renewLedgerMerges(): Promise<string[]> {
     if (ok) done.push(key);
   };
   await renew(ACTIVE_KEY, 0, activeIdsDb, (s) => s.size, (s, b) => new Set([...s, ...b.world.ids]), (s) => [...s]);
-  // (PROFILE_COPIES) the badge copy is taken from the merged list while it is at hand: the list is not made a second time
-  let badges: BadgeCopy | null = null, B: typeof import("@/lib/badgeinfo") | null = null;
-  if (profiles) await apart("badges", async () => { B = await import("@/lib/badgeinfo"); });
-  await renew(SOLVED_KEY, SOLVED_PAGE_STALE, solvedDb, (l) => l.length, (_v, b) => {
-    const list = b.L.mergeSolved(b.solved, b.extra, b.world);
-    try { badges = B?.badgeCopyOf(list) ?? null; } catch (e) { console.error("profile copies", "badges", e); }
-    return list;
-  }, compactSolvedList);
+  await renew(SOLVED_KEY, SOLVED_PAGE_STALE, solvedDb, (l) => l.length, (_v, b) => b.L.mergeSolved(b.solved, b.extra, b.world), compactSolvedList);
   await renew(STATS_KEY, STATS_PAGE_STALE, statsDb, (s) => s.solved.length, (s, b) => b.L.mergeStats(s, b.extra, b.world), (s) => s);
   if (profiles) {
-    await apart("badges", async () => {
-      if (badges && done.includes(SOLVED_KEY) && await renewGlobal(BADGES_KEY, 300, LB_STALE_ALL, async () => ({ value: badges, ok: true }))) done.push(BADGES_KEY);
-    });
     // the same merge as getLeaderboardRead's
     await apart("board", () => renew<Leader2[], Leader2[]>(LB_KEY, LB_STALE_ALL, async () => (await leaderboard2Db()) ?? [], (l) => l.length,
       (v, b) => b.L.mergeBoard(v, readAt("leaderboard2", {}), b.solved, b.solvedAt, b.extra, b.world), (v) => v));
+    // Last, from the list merged once more: made inside the solved list's own renewal, it raised that step's peak memory, and
+    // a run cut off there lost the solved list and the statistics, which every page needs.
+    await apart("badges", async () => {
+      if (!used || !done.includes(SOLVED_KEY)) return;
+      const { badgeCopyOf } = await import("@/lib/badgeinfo");
+      const value = badgeCopyOf(used.L.mergeSolved(used.solved, used.extra, used.world));
+      if (await renewGlobal(BADGES_KEY, 300, LB_STALE_ALL, async () => ({ value, ok: true }))) done.push(BADGES_KEY);
+    });
   }
   // The isolate goes on answering requests, which need none of this now that the copies are there.
   if (used && BASE?.value === used) {
