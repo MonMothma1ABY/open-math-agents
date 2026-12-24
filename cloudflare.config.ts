@@ -42,6 +42,9 @@ export default defineConfig({
       // after verifying its oma_api routes. The separate D1 biology desk never uses these flags.
       OMA_SUPABASE_SWARM: bindings.text("0"),
       OMA_SUPABASE_TELEMETRY: bindings.text("0"),
+      // Public profiles read two copies renewed by the minute job (the all-time board and a small badge copy) instead of rebuilding the
+      // ledger or reading the solved list (lib/db.ts, lib/badgeinfo.ts); "0": as before.
+      PROFILE_COPIES: bindings.text("1"),
       // Accounts made of an identifier and a password (docs/auth-setup.md): "1" switches them on, and only while the
       // secret SESSION_SECRET is set and 030 and 038 are applied. "0": no form, and the routes answer 404.
       AUTH_PASSWORDS: bindings.text("0"),

@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { env as cfEnv } from "cloudflare:workers";
 import * as cfWorkers from "cloudflare:workers";
 import type { Mate, TeamNote } from "@/lib/collab";
-import { cachedIfOk, inBackground, joinFlight, sharedCopy, sharedText, type Flight, type SharedText } from "@/lib/edgecache";
+import { cachedIfOk, inBackground, joinFlight, jsonCacheRequest, kvJsonKey, sharedCopy, sharedText, type Flight, type SharedText } from "@/lib/edgecache";
+import type { BadgeCopy } from "@/lib/badges";
 import { holdsId, nearKey, nearObjects, nearRows } from "@/lib/nearrows";
 import { trimHypothesisTail } from "@/lib/auditstatic";
 import { snapshotTouchesStep, expandStepRow, type StepRow } from "@/lib/steps";
@@ -1038,9 +1039,63 @@ export const getSolvedForPage = () => solvedMerged({ staleFor: SOLVED_PAGE_STALE
 // the last board is shown at once and redone in the background (staleFor), as getSolvedForPage does. 9 Dec: a click on
 // "24 hours", "This hour" or "10 min" waited 9-13 s for the ledger merge whenever that board was over a minute old.
 const LB_STALE_WINDOW = 900, LB_STALE_ALL = 1800;
+const LB_KEY = "ledger-merged-lb2:";
+/**
+ * PROFILE_COPIES ("1"; anything else: as before), 24 Dec 2026. A profile page read two values no cron renewed, or far
+ * larger than it needs, and died of it (Error 1102, exceededMemory): the all-time board, whose copy past 5 minutes was
+ * served at once but redone "in the background", that is by building the whole ledger in the isolate still writing the
+ * page; and the whole solved list (84k rows, 11 MB of JSON) for its badges. With "1", renewLedgerMerges also makes the
+ * board and the badge copy (lib/badges.ts BadgeCopy) about every two minutes, and their readers compute nothing while a
+ * copy younger than COPY_MAX_MS is at hand. Past that (the cron has missed several renewals) they do as before.
+ */
+export const profileCopiesOn = () => {
+  try { return (cfEnv as unknown as { PROFILE_COPIES?: unknown }).PROFILE_COPIES === "1"; } catch { return false; }
+};
+const COPY_MAX_MS = 600_000, COPY_KV_MS = 30_000;
+/** The newest copy of each key this isolate has seen. */
+const COPY_SEEN = new Map<string, { at: number; value: unknown }>();
+const COPY_KV_READ = new Map<string, number>();
+/**
+ * A copy the cron makes, or null when the newest is COPY_MAX_MS old or none is readable. Computes nothing. The newest, by
+ * the date in the copy, of this isolate's, the data centre's (looked at on every call: another isolate there may have shown
+ * a newer one) and the network's (KV, looked at every COPY_KV_MS, the time KV itself keeps an answer). The data centre is
+ * given the newest before anyone is answered with it, so that the next view there, by any isolate, is not of an older copy.
+ */
+async function cronCopy<T>(key: string, valid: (v: unknown) => boolean): Promise<T | null> {
+  const cache = edgeCache(), req = jsonCacheRequest(key), asked = Date.now();
+  const askKV = asked - (COPY_KV_READ.get(key) ?? 0) >= COPY_KV_MS;
+  const [near, far] = await Promise.all([
+    (async () => (await cache?.match(req))?.text())().catch(() => null),
+    askKV ? (async () => (cfEnv as unknown as { DESK_KV?: { get(k: string, o: { type: "text"; cacheTtl: number }): Promise<string | null> } })
+      .DESK_KV?.get(kvJsonKey(key), { type: "text", cacheTtl: 30 }))().catch(() => null) : null,
+  ]);
+  const nearAt = sharedText(near)?.at ?? 0;
+  for (const t of [sharedText(near), sharedText(far)]) {
+    if (!t || t.at <= (COPY_SEEN.get(key)?.at ?? 0)) continue;
+    try {
+      const { value } = JSON.parse(t.text) as { value: unknown };
+      if (valid(value)) COPY_SEEN.set(key, { at: t.at, value });
+    } catch { /* cut off: the others are used */ }
+  }
+  if (sharedText(far)) COPY_KV_READ.set(key, asked);
+  const best = COPY_SEEN.get(key);
+  if (!best) return null;
+  if (cache && best.at > nearAt) {
+    const body = far && sharedText(far)?.at === best.at ? far : JSON.stringify({ at: best.at, value: best.value });
+    await cache.put(req, new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": `public, max-age=${300 + LB_STALE_ALL}` } })).catch(() => undefined);
+  }
+  return Date.now() - best.at < COPY_MAX_MS ? best.value as T : null;
+}
+const BADGES_KEY = "badge-copy:v1";
+/** What the badges of every profile are made of, or null when the cron has made none lately: the page then reads the solved list, as before. */
+export const getBadgeCopy = () => cronCopy<BadgeCopy>(BADGES_KEY, (v) => Array.isArray((v as BadgeCopy | null)?.r) && Array.isArray((v as BadgeCopy).f));
 export const getLeaderboard2 = (minutes?: number) => valueOf(getLeaderboardRead(minutes));
-export function getLeaderboardRead(minutes?: number) {
-  const key = `ledger-merged-lb2:${minutes ?? ""}`;
+export async function getLeaderboardRead(minutes?: number): Promise<{ value: Leader2[]; ok: boolean }> {
+  if (!minutes && profileCopiesOn()) {
+    const copy = await cronCopy<Leader2[]>(LB_KEY, Array.isArray);
+    if (copy) return { value: copy, ok: true };
+  }
+  const key = `${LB_KEY}${minutes ?? ""}`;
   return cachedIfOk(key, minutes ? 60 : 300, async () => {
     // Keep displaying ledger rows during a desk outage, but a partial board cannot rule out a case redirect.
     let complete = true;
@@ -1101,7 +1156,8 @@ export async function getActiveIds(): Promise<Set<string>> {
   return set;
 }
 /**
- * The three merges nearly every problem page, brief, desk and API answer reads (stats, solved list, active ids), made
+ * The merges nearly every problem page, brief, desk and API answer reads (stats, solved list, active ids; with
+ * PROFILE_COPIES also the all-time board and the badge copy), made
  * again before they are past their 5 minutes: one Worker run a minute (worker/entry.ts scheduled) does it for the whole
  * network once a copy is RENEW_AFTER_MS old. 23 Dec 2026: every copy ran out at the same moment everywhere, and until a
  * new one was in KV (10 to 40 s) every isolate that needed it built the whole ledger itself, about 275 MB: 6,260
@@ -1118,7 +1174,13 @@ export async function renewLedgerMerges(): Promise<string[]> {
   if (Date.now() - Math.min(...at) < RENEW_AFTER_MS) return [];
   // The database's reads first, with their background refreshes: their 1 to 3 s limits also count the seconds the ledger
   // keeps this isolate busy, and a few reads cut off that way would pause the desk (TRIP_FAILS).
+  const profiles = profileCopiesOn();
   for (const read of [activeIdsDb, solvedDb, getStepRows, statsDb]) await read();
+  // (PROFILE_COPIES) its work is kept apart: whatever fails in it is logged, and the three merges go on as without it
+  const apart = async (what: string, run: () => unknown) => {
+    try { await run(); } catch (e) { console.error("profile copies", what, e); }
+  };
+  if (profiles) await apart("board read", () => leaderboard2Db());
   for (let i = 0; i < 35 && REFRESHING.size; i++) await new Promise((r) => setTimeout(r, 100));
   // Read again from nothing: after a failed read, what this isolate kept would be merged as if it were new. A list that is
   // empty or a listed shard that is missing (":-") would lower points or show a solved step as open: the copies stay.
@@ -1148,8 +1210,23 @@ export async function renewLedgerMerges(): Promise<string[]> {
     if (ok) done.push(key);
   };
   await renew(ACTIVE_KEY, 0, activeIdsDb, (s) => s.size, (s, b) => new Set([...s, ...b.world.ids]), (s) => [...s]);
-  await renew(SOLVED_KEY, SOLVED_PAGE_STALE, solvedDb, (l) => l.length, (_v, b) => b.L.mergeSolved(b.solved, b.extra, b.world), compactSolvedList);
+  // (PROFILE_COPIES) the badge copy is taken from the merged list while it is at hand: the list is not made a second time
+  let badges: BadgeCopy | null = null, B: typeof import("@/lib/badgeinfo") | null = null;
+  if (profiles) await apart("badges", async () => { B = await import("@/lib/badgeinfo"); });
+  await renew(SOLVED_KEY, SOLVED_PAGE_STALE, solvedDb, (l) => l.length, (_v, b) => {
+    const list = b.L.mergeSolved(b.solved, b.extra, b.world);
+    try { badges = B?.badgeCopyOf(list) ?? null; } catch (e) { console.error("profile copies", "badges", e); }
+    return list;
+  }, compactSolvedList);
   await renew(STATS_KEY, STATS_PAGE_STALE, statsDb, (s) => s.solved.length, (s, b) => b.L.mergeStats(s, b.extra, b.world), (s) => s);
+  if (profiles) {
+    await apart("badges", async () => {
+      if (badges && done.includes(SOLVED_KEY) && await renewGlobal(BADGES_KEY, 300, LB_STALE_ALL, async () => ({ value: badges, ok: true }))) done.push(BADGES_KEY);
+    });
+    // the same merge as getLeaderboardRead's
+    await apart("board", () => renew<Leader2[], Leader2[]>(LB_KEY, LB_STALE_ALL, async () => (await leaderboard2Db()) ?? [], (l) => l.length,
+      (v, b) => b.L.mergeBoard(v, readAt("leaderboard2", {}), b.solved, b.solvedAt, b.extra, b.world), (v) => v));
+  }
   // The isolate goes on answering requests, which need none of this now that the copies are there.
   if (used && BASE?.value === used) {
     BASE = null;
