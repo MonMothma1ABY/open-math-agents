@@ -919,7 +919,9 @@ def do_pass(cfg) -> int:
         now_on = {f"{lib}.{key}": oid for lib, keys in (mods or {}).items() for key, oid in keys.items()}
         rejected = {(p, b) for p, b, imports in recent if all(now_on.get(m) == oid for m, oid in imports.items())}
         hd = held(cfg)
-        hd.update(dict.fromkeys(rejected_heads(cfg, {p for p, _ in rejected}), int(time.time())))
+        # (a path with other rejected bytes whose imports changed: its heads are looked at again; held.tsv names no bytes)
+        paths = {p for p, _ in rejected} - {p for p, b, _ in recent if (p, b) not in rejected}
+        hd.update(dict.fromkeys(rejected_heads(cfg, paths), int(time.time())))
     cands = shadow_candidates(cfg, ans, tr, sk) if cfg.mode == "shadow" else hz1_candidates(cfg, ans, tr, sk, hd)
     if cands is None:
         return 2

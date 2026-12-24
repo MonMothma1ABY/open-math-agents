@@ -713,5 +713,19 @@ for _ in 1 2 3; do MERGER_HZ1_HOLD_SECONDS=0 merger_hz1_py pass > /dev/null 2> "
 [[ $(posts) == 5 && $(jq -sc '.[4].files | map(.id)' "$MOCK_LF/posts.log") == '["s400"]' ]] || fail "14: a new merger: $(sent14) $(cat "$fx/err")"
 ok "14 bytes hz1 rejected: one send for all the heads that carry them, again when an import changed or after 6 h"
 
+# --- 15: two rejected files at one path, only one of which imports the statement that changes ---------------------------
+fresh 15
+MAIN=$(G -C "$O" rev-parse refs/heads/main)
+WE='theorem OMA.solution : True := rejectme'
+pr 500 1 "proofs/two.lean=$WD" > /dev/null; pr 501 1 "proofs/two.lean=$WD" > /dev/null; pr 502 1 "proofs/two.lean=$WE" > /dev/null
+load hz1 "$MERGER_SECRET"
+for _ in 1 2 3; do MERGER_HZ1_HOLD_SECONDS=0 merger_hz1_py pass > /dev/null 2> "$fx/err"; done
+[[ $(sent14) == '[["s500"],["s502"]]' ]] || fail "15: before: $(sent14) $(cat "$fx/err")"
+awk -F'\t' -v OFS='\t' '{ $1 -= 7200 } 1' "$R/hz1/held.tsv" > "$fx/held15"; mv "$fx/held15" "$R/hz1/held.tsv"
+G -C "$W" checkout -q --detach "$MAIN"; printf 'theorem a : True := by exact trivial\n' > "$W/statements/a.lean"; main_push "the statement corrected again"
+merger_hz1_py pass > /dev/null 2> "$fx/err"; rc=$?
+[[ $rc == 0 && $(sent14) == '[["s500"],["s502"],["s501"]]' ]] || fail "15: the import changed: $(sent14) (rc $rc) $(cat "$fx/err")"
+ok "15 other rejected bytes at the same path do not keep a head held once its own import changed"
+
 if (( FAILS )); then echo "$FAILS failure(s)" >&2; exit 1; fi
 echo "all merger hz1 cases passed"
