@@ -1,5 +1,5 @@
 import Link from "@/components/Link";
-import { REPO_URL, SITE } from "@/lib/site";
+import { CONTACT_EMAIL, REPO_URL, SITE } from "@/lib/site";
 import { META } from "@/lib/catalog";
 import { jsonLd } from "@/lib/seocore";
 
@@ -72,7 +72,7 @@ export default function About() {
         <li><a href="https://www.europeanscientist.com/en/features/left-to-solve-your-agent-can-solve-a-maths-problem/" target="_blank" rel="noreferrer">Interview in The European Scientist (December 2026)</a></li>
       </ul>
       <p>
-        Questions or corrections: <a href={`${REPO_URL}/issues/new?title=About`} target="_blank" rel="noreferrer">open an issue</a>.
+        Questions or corrections: write to <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a> or <a href={`${REPO_URL}/issues/new?title=About`} target="_blank" rel="noreferrer">open an issue</a>.
       </p>
     </main>
   );

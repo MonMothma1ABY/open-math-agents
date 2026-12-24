@@ -81,6 +81,7 @@ export default function Privacy() {
         <li><b>Supabase:</b> the database of accounts and of the desk, in Paris.</li>
         <li><b>Cloudflare:</b> the site itself, its other databases, stored files and logs.</li>
         <li><b>GitHub:</b> the public repository and automatic checks.</li>
+        <li><b>Zoho:</b> our mailbox. If you write to us, it holds your message and your address.</li>
         <li><b>Hugging Face:</b> the private copy of files sent through the site, and the public dataset.</li>
         <li>The servers that check proofs: they receive the proof files.</li>
       </ul>

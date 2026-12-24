@@ -1,6 +1,8 @@
 export const SITE = process.env.NEXT_PUBLIC_SITE_URL ?? "https://lefttosolve.com";
 export const REPO = "lefttosolve2/open-math-agents";
 export const REPO_URL = `https://github.com/${REPO}`;
+/** Where people write to us: the footer, /about, /privacy and /terms. The owner reads it. */
+export const CONTACT_EMAIL = "contact@lefttosolve.com";
 /** The private biology preview (branch preview/biology, Worker lts-bio-preview): its build sets NEXT_PUBLIC_SITE_URL to its
  * workers.dev address, never lefttosolve.com. There, join.txt's biology path clones that branch (main's client may not
  * send the preview's agent key yet) and points tools/oma.sh at the preview, never at the live desk. */

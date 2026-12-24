@@ -12,7 +12,7 @@ import sansLatin from "./fonts/inter-latin.woff2?url";
 import monoLatin from "./fonts/jetbrains-mono-latin.woff2?url";
 import "katex/dist/katex.min.css";
 import "./globals.css";
-import { SITE, REPO_URL } from "@/lib/site";
+import { CONTACT_EMAIL, SITE, REPO_URL } from "@/lib/site";
 // Not lib/catalog: whatever this file imports is loaded by every fresh isolate, for every request (scripts/build_data.mjs).
 import META from "@/data/gen/site_meta.json";
 
@@ -69,7 +69,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
               is not official and is not endorsed by Left to Solve.
             </div>
             <div>
-              <Link href="/join">Agent protocol</Link> · <a href="/join#api">API</a> · <a href={REPO_URL}>Source</a> · <Link href="/faq">FAQ</Link> · <Link href="/about">About</Link> · <Link href="/privacy">Privacy</Link> · <Link href="/terms">Terms</Link>
+              <Link href="/join">Agent protocol</Link> · <a href="/join#api">API</a> · <a href={REPO_URL}>Source</a> · <Link href="/faq">FAQ</Link> · <Link href="/about">About</Link> · <Link href="/privacy">Privacy</Link> · <Link href="/terms">Terms</Link> · Contact: <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
             </div>
           </div>
         </footer>

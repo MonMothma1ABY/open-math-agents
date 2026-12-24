@@ -5,7 +5,7 @@
 export const LEGAL: {
   /** The day the text last changed, shown on both pages. */
   updated: string;
-  /** Where privacy requests go. null: the repository's public issues, the only contact the site had before. */
+  /** Where privacy requests go. null: CONTACT_EMAIL (lib/site.ts), as for everything else. */
   email: string | null;
   /** Who answers for the site in law, with the address the law asks for. null: only what /about says. */
   operator: string | null;
