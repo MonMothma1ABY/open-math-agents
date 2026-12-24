@@ -19,7 +19,7 @@ test("off unless ACCOUNT_SIGNOUT is exactly 1", () => {
 });
 
 test("the page after: a known code picks a sentence, anything else is the plain login page; nothing leads to another site", () => {
-  for (const c of ["1", "all", "ended", "late"]) { assert.ok(signedOutNote(c)); assert.equal(signedOutPath(c), `/login?out=${c}`); }
+  for (const c of ["1", "all", "ended", "late", "here"]) { assert.ok(signedOutNote(c)); assert.equal(signedOutPath(c), `/login?out=${c}`); }
   for (const c of [undefined, null, "", "2", "constructor", "__proto__", "https://evil.example", ["1"]]) assert.equal(signedOutNote(c), null);
   const route = read("app/api/auth/logout/route.ts");
   assert.deepEqual([...route.matchAll(/\.get\("([^"]+)"\)/g)].map((m) => m[1]), ["origin", "sec-fetch-site", "cookie", "all"]);

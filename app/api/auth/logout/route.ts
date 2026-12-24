@@ -16,10 +16,11 @@ export async function POST(req: Request): Promise<Response> {
   // The session is ended without being read first: a failed read must not leave it alive behind a cleared cookie.
   const idHash = await sessionIdHash(cfg.secret, readCookie(req.headers.get("cookie"), SESSION_COOKIE));
   const all = new URLSearchParams(await readCapped(req, 1024).catch(() => "")).get("all") === "1";
-  // (everywhere: if it could not be done, say so and stay, rather than leave the others open unseen)
+  // Everywhere, and it could not be done: /account cannot be shown either while the database is away (it leads to /login, which would look
+  // signed out), so this browser is signed out and told that the others may still be open. Switch off: as before.
   const every = !all ? null : idHash ? await endAllSessions(idHash) : "gone";
-  if (every === "failed" || (every === "gone" && idHash && !signOutOn())) return seeOther(cfg, "/account?error=unavailable");
+  if (!signOutOn() && (every === "failed" || (every === "gone" && idHash))) return seeOther(cfg, "/account?error=unavailable");
   const one = idHash && !all ? await endSession(idHash) : true;
-  const how = every === "ended" ? "all" : every === "gone" ? "ended" : one ? "1" : "late";
+  const how = every === "failed" ? "here" : every === "ended" ? "all" : every === "gone" ? "ended" : one ? "1" : "late";
   return seeOther(cfg, signOutOn() ? signedOutPath(how) : "/", [clearCookie(SESSION_COOKIE), hintCookie(false)]);
 }

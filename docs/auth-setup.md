@@ -163,7 +163,7 @@ absent and `/api/auth/password/*` answers 404. Code: `lib/passwordcore.ts`, `lib
   nothing more is asked of the server.
 - It ends the session in the database, removes both cookies and leads to `/login?out=1`, which says "You are signed out". A session
   that is over already gives the same. If the database does not answer, the cookies go all the same and the page says that our side
-  ends later. "Sign out everywhere" (`/account`) then stays logged in and says so, since the others would still be open.
+  ends later. "Sign out everywhere" (`/account`) then signs out this browser and says that the others may still be open.
 - From that page, and from "Use another account" on `/login` (`?pick=1`), GitHub and Google are asked to show their account picker
   (`prompt=select_account`). X and LinkedIn document no such thing: log out there first. Signing out here never logs anybody out of them.
 - "Back": `/account` and `/login` are `no-store`; a page a browser kept whole asks for itself again (`HINT_SCRIPT_BACK`).

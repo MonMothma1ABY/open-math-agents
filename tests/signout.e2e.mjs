@@ -89,7 +89,8 @@ ok("... and names nobody", !mine.includes("sample-data"));
 // the database does not answer (last: the desk's breaker then pauses it for this server)
 await ctl({ down: true });
 r = await post("/api/auth/logout", other, "all=1");
-ok("no database, everywhere: still logged in, and told so", to(r) === "/account?error=unavailable" && !r.headers.getSetCookie().length, to(r));
+ok("no database, everywhere: this browser is out, and told that the others may still be open", to(r) === "/login?out=here" && gone(r), to(r));
+ok("... on the page it leads to", (await page("/login?out=here")).includes("may still be open"));
 r = await post("/api/auth/logout", other);
 ok("no database: the browser is out and told that our side ends later", to(r) === "/login?out=late" && gone(r), to(r));
 await ctl({ down: false });
