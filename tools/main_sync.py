@@ -53,7 +53,9 @@ fetch nothing (every read-only git call here runs with GIT_NO_LAZY_FETCH=1); no 
     and the site defers what needs it. No facts at all when ls-tree fails. Nothing else in the sync depends on them.
     Bounded (review r7 P2: 5,000 ids of 128 characters were 655 KB on the last chunk, past what the site reads): flagged
     only within FLAGGED_MAX ids and FLAGGED_MAX_BYTES of compact JSON (lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES, which the
-    site checks again), else left out (unknown: the site defers a new proof, never credits it); and the facts go on the
+    site checks again), else left out (unknown: the site defers a new proof, never credits it), with an ::error on stderr
+    (24 Dec: main had passed 5,000 on 13 Dec, and every sync left the list out without a word), a ::warning from
+    FLAGGED_WARN of either bound on; and the facts go on the
     last chunk only when it has room for them within BYTES, else on a chunk of their own after it, with no entries.
 Chunks: at most MAX entries (MAIN_SYNC_MAX is 2,000) and BYTES of JSON (the site reads at most 512,000 bytes a call).
 """
@@ -75,8 +77,9 @@ NO_LAZY = {"GIT_NO_LAZY_FETCH": "1"}   # (a missing object is an error, never fe
 LAND_STOP_FILE = ".github/land-audit-stop"                        # tools/site_batch.sh LAND_STOP_FILE
 RULE_FILES = ["tools/lint.py", "tools/large_proofs.txt"]          # tools/site_batch.sh proof_rules (lib/mainindex.ts MAIN_RULE_FILES)
 REVIEW_FILES = ["content/open_review.json", "content/community_review.json"]   # tools/batch_lib.sh flags_of
-FLAGGED_MAX = 5000                                                 # lib/mainindex.ts MAIN_FLAGGED_MAX
-FLAGGED_MAX_BYTES = 200000                                         # lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES
+FLAGGED_MAX = 30000                                                # lib/mainindex.ts MAIN_FLAGGED_MAX
+FLAGGED_MAX_BYTES = 400000                                         # lib/mainindex.ts MAIN_FLAGGED_MAX_BYTES
+FLAGGED_WARN = 0.75       # of either bound: a warning on every sync from there on (stderr: the job's log and annotations)
 FLAG_RE = re.compile(r"^[A-Za-z0-9_.'-]{1,128}$")
 
 
@@ -419,6 +422,24 @@ def delta_calls(ws, commit, base, index_file=None):
     return len(chunks(commit, base, added, sorted(removed)))
 
 
+def flagged_fact(flagged):
+    """The sorted list of these ids to send, or None (left out: the site then defers every new proof), never silently."""
+    bad = [x for x in flagged if not FLAG_RE.match(x)]
+    fl = sorted(flagged)
+    n = len(json.dumps(fl, separators=(",", ":")))   # (the compact JSON, as sent and as the site measures it)
+    size = f"{len(fl)} ids of {FLAGGED_MAX}, {n} bytes of {FLAGGED_MAX_BYTES}"
+    raise_it = "raise FLAGGED_MAX and FLAGGED_MAX_BYTES (tools/main_sync.py) and MAIN_FLAGGED_MAX and MAIN_FLAGGED_MAX_BYTES (lib/mainindex.ts), the site first"
+    if bad:
+        print(f"::error title=main sync: review flags not sent::{len(bad)} malformed ids: the accept lane defers every new proof", file=sys.stderr)
+        return None
+    if len(fl) > FLAGGED_MAX or n > FLAGGED_MAX_BYTES:
+        print(f"::error title=main sync: review flags not sent::{size}: the accept lane defers every new proof; {raise_it}", file=sys.stderr)
+        return None
+    if len(fl) > FLAGGED_WARN * FLAGGED_MAX or n > FLAGGED_WARN * FLAGGED_MAX_BYTES:
+        print(f"::warning title=main sync: review flags near their bound::{size}: {raise_it}", file=sys.stderr)
+    return fl
+
+
 def facts(ws, commit, end=None):
     """The facts of COMMIT's tree for the site (see above), or None when its tree cannot be listed. Bounded: each git
     call at most FETCH_MAX_S and never past END; nothing fetched."""
@@ -450,10 +471,8 @@ def facts(ws, commit, end=None):
         except (subprocess.CalledProcessError, subprocess.TimeoutExpired, OSError, ValueError):
             flagged = None
             break
-    if flagged is not None and len(flagged) <= FLAGGED_MAX and all(FLAG_RE.match(x) for x in flagged):
-        fl = sorted(flagged)
-        # (the byte budget, on the compact JSON as sent and as the site measures it: past it, left out, unknown)
-        if len(json.dumps(fl, separators=(",", ":"))) <= FLAGGED_MAX_BYTES: f["flagged"] = fl
+    fl = None if flagged is None else flagged_fact(flagged)
+    if fl is not None: f["flagged"] = fl
     return f
 
 

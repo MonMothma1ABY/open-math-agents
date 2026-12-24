@@ -132,8 +132,10 @@ export type MainSyncRequest = {
  */
 export type MainFacts = { landStop: boolean | null; rules: string | null; flagged: string[] | null };
 export const MAIN_RULE_FILES = ["tools/lint.py", "tools/large_proofs.txt"] as const;
-export const MAIN_FLAGGED_MAX = 5000;
-export const MAIN_FLAGGED_MAX_BYTES = 200_000;
+/** (30,000 ids, 400,000 bytes: 24 Dec, main had 6,087 ids in 91 KB, about 500 more a day; the list goes alone on its chunk when
+ * it must, so its bytes stay under QUEUE_BODY_MAX, 512,000, with room for the token. The tool's bounds never above these.) */
+export const MAIN_FLAGGED_MAX = 30_000;
+export const MAIN_FLAGGED_MAX_BYTES = 400_000;
 const FLAG_ID_RE = /^[A-Za-z0-9_.'-]{1,128}$/;
 /** A sync body's facts (null: none sent, or not one: never a reason to refuse the chunk, whose index is what counts). */
 export function parseMainFacts(v: unknown): MainFacts | null {

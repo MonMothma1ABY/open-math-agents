@@ -106,5 +106,18 @@ if node --version > /dev/null 2>&1; then
   [[ $site == '[null,1500]' ]] || fail "10. the site's parse of the facts' own chunk: $site"
 fi
 
+# 11. (24 Dec) main's own size, past the 5,000 ids of before: 6,500 ids sent, nothing said; from 3/4 of a bound on, sent
+# with a warning; past it, left out with an error (never silently); the site keeps what is sent
+err() { python3 -I "$here/tools/main_sync.py" "$fx/seed" "$1" - "$fx/oe" sync-facts-11 2026-12-19T10:00:00Z 2>&1 > /dev/null; }
+ids 6500 13 > "$fx/seed/content/open_review.json"; c11=$(commit eleven)
+got=$(sync "$fx/seed" "$c11" "$fx/o11")
+[[ $(jq '.flagged | length' <<< "$got") == 6500 && -z $(err "$c11") ]] || fail "11. 6,500 flags: $(head -c 200 <<< "$got") $(err "$c11")"
+ids 23000 10 > "$fx/seed/content/open_review.json"; c12=$(commit twelve)
+got=$(sync "$fx/seed" "$c12" "$fx/o12" 2> /dev/null)
+[[ $(jq '.flagged | length' <<< "$got") == 23000 && $(err "$c12") == "::warning "*"23000 ids of 30000"* ]] || fail "11. near the bound: $(err "$c12")"
+ids 30001 6 > "$fx/seed/content/open_review.json"; c13=$(commit thirteen)
+got=$(sync "$fx/seed" "$c13" "$fx/o13" 2> /dev/null)
+jq -e '.landStop == true and (has("flagged") | not)' <<< "$got" > /dev/null && [[ $(err "$c13") == "::error "*"30001 ids of 30000"* ]] || fail "11. past the bound: $(err "$c13")"
+
 if (( FAILS )); then echo "main sync facts: $FAILS FAILED"; exit 1; fi
 echo "main sync facts: all checks passed"

@@ -11,6 +11,7 @@ import { DatabaseSync } from "node:sqlite";
 import { D1SubmitStore } from "../lib/submitstore.ts";
 import { PR_LEDGER_SCHEMA, acceptShadow, acceptSummary, resetAcceptSchema, resetAcceptUnmirrored } from "../lib/acceptshadow.ts";
 import { ACCEPT_ENV_WINDOW_MS, laneAdmit } from "../lib/acceptadmit.ts";
+import { parseMainFacts } from "../lib/mainindex.ts";
 import { lanePolicy, parseLaneKeys } from "../lib/acceptlane.ts";
 import { canonicalJson, parseReceiptKeys, verifyReceipt } from "../lib/hzreceipt.ts";
 
@@ -176,6 +177,11 @@ test("a lane's admit and envOnMain are ignored: asserting 'ok' never admits a fi
     [72, false, ["not_admitted", "admit:env_unknown", "env_commit_unknown"]],
     [73, false, ["not_admitted", "admit:flagged_in_review"]],
   ]);
+  // (24 Dec) the same at main's size, past the 5,000 flags that were dropped whole: the list as the sync's facts keep it
+  const many = parseMainFacts({ flagged: ["flg", ...Array.from({ length: 6500 }, (_, i) => `s${String(i).padStart(12, "0")}`)] })?.flagged;
+  hist(db, MAIN, 60_000, { flagged: many ? JSON.stringify(many) : null });
+  const adm = await laneAdmit(dbx, [laneFile(74, "proofs/e.lean", await k.sign(record(74, "proofs/e.lean"))), laneFile(73, "proofs/flg.lean", await k.sign(record(73, "proofs/flg.lean")))], NOW, globalThis.__acc.verify);
+  assert.deepEqual(adm.files.map((f) => f.admit), ["ok", "flagged_in_review"]);
   // the land audit's stop on the index commit: nothing admitted, whatever the lane says
   hist(db, MAIN, 60_000, { landStop: 1 });
   const [[, b2]] = await quietly(async () => post({ action: "accept", claim: CLAIM, files: [laneFile(74, "proofs/e.lean", await k.sign(record(74, "proofs/e.lean")), ok)] }));

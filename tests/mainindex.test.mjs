@@ -608,11 +608,22 @@ test("POST /api/queue purge_candidates, purge_confirm: the batch workflow's toke
 
 test("r8 P2: main_sync facts' review flags within a byte budget (MAIN_FLAGGED_MAX_BYTES, as tools/main_sync.py): past it, unknown (null), so the lane's new proofs defer", { skip: !sqlite && "node:sqlite unavailable" }, async () => {
   const { MAIN_FLAGGED_MAX, MAIN_FLAGGED_MAX_BYTES } = await import("../lib/mainindex.ts");
+  const { QUEUE_BODY_MAX } = await import("../lib/submitcore.ts"), { readFileSync } = await import("node:fs");
   const base = { commit: C1, base: null, syncId: "sync-abcdef", seq: 1, observedAt: "2026-12-05T10:00:00Z", reset: true, added: [], removed: [] };
   const rules = { "tools/lint.py": B("a"), "tools/large_proofs.txt": null };
   const ids = (n, len) => Array.from({ length: n }, (_, i) => `s${String(i).padStart(len - 1, "0")}`);
+  // (24 Dec: main's flags, 6,087 ids, about 500 more a day, passed the 5,000 of before and were dropped whole: a list of
+  // 20,000 ids of main's mean length is kept, and the list at its bound fits the site's call)
+  const main = ids(20_000, 13);
+  assert.equal(parseMainSync({ ...base, facts: { landStop: false, rules, flagged: main } }).facts.flagged?.length, main.length);
+  assert.equal(parseMainSync({ ...base, facts: { landStop: false, rules, flagged: ids(MAIN_FLAGGED_MAX + 1, 6) } }).facts.flagged, null, "past the count: unknown");
+  assert.ok(MAIN_FLAGGED_MAX_BYTES + 50_000 < QUEUE_BODY_MAX);
+  // (the tool's bounds are the site's)
+  const tool = readFileSync(new URL("../tools/main_sync.py", import.meta.url), "utf8");
+  assert.equal(Number(tool.match(/^FLAGGED_MAX = (\d+)/m)[1]), MAIN_FLAGGED_MAX);
+  assert.equal(Number(tool.match(/^FLAGGED_MAX_BYTES = (\d+)/m)[1]), MAIN_FLAGGED_MAX_BYTES);
   // Codex's case: 5,000 ids of 128 characters (655 KB on the last chunk in r7, past the site's 512,000-byte call)
-  const big = ids(MAIN_FLAGGED_MAX, 128);
+  const big = ids(5000, 128);
   assert.ok(JSON.stringify(big).length > 600_000);
   assert.deepEqual(parseMainSync({ ...base, facts: { landStop: false, rules, flagged: big } }).facts,
     { landStop: false, rules: `tools/lint.py=${B("a")};tools/large_proofs.txt=-`, flagged: null }, "past the budget: unknown, the other facts kept");
