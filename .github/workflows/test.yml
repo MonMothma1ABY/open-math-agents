@@ -79,7 +79,7 @@ jobs:
         id: lint
         run: python3 -I tests/test_lint.py && python3 -I tests/test_lint_already_proved.py
       - name: Proof checker verdicts
-        run: python3 -I tests/test_check.py
+        run: python3 -I tests/test_check.py && python3 -I tests/test_check_proof_workflow.py
       - name: leanfast client and live shadow
         run: python3 -I tests/test_leanfast_sign.py && python3 -I tests/test_leanfast_shadow_live.py
       - name: Checking boxes (pinned receipt keys, each client's server URL)
@@ -428,6 +428,8 @@ jobs:
       - *open-tree   # (bash, git, jq and python only: no Node here)
       - name: The site's queue landed by the batch job (tools/site_batch.sh against a mock site)
         run: bash tests/test_site_batch.sh
+      - name: Opt-in site landing coalescing (local bare origins)
+        run: bash tests/test_site_land_coalesce.sh
       - name: This run's one read of the repository (.github/read_tree.sh, a Git that refuses reads)
         run: bash tests/test_read_tree.sh
       - name: The other readers (CodeQL, physics-check), and GitHub's archive over HTTP (redirect, export attributes, submodules)
@@ -438,6 +440,12 @@ jobs:
         run: bash tests/test_mirror.sh --artifact-only
       - name: The site gate (site-gate.yml, tools/site_lane.sh SITE_LANE_GATE=1; batch-pr.yml's job gate)
         run: bash tests/test_site_gate.sh
+      - name: Mirror exact-parent checks, history and queue protocol (no sockets)
+        run: |
+          python3 -I tests/test_landing_recheck.py
+          python3 -I tests/test_mirror_history.py
+          python3 -I tests/test_mock_site_github.py
+          python3 -I tests/test_mirror_requeue.py
       - name: The accept mirror (tools/accept_mirror.sh against a mock site and a local origin; batch-pr.yml's job accept_mirror)
         run: bash tests/test_accept_mirror.sh
       - name: The [batch] and [site] lanes through the publisher (.github/publisher-lanes, PB4; a stubbed decision store)
