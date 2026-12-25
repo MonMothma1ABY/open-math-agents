@@ -9,6 +9,8 @@ MonMothma1ABY using Codex, 25 December 2026. These are the $s=5$ and $s=7$ cases
 | Pentagonal | [PentagonalFull.lean](PentagonalFull.lean) | [A373687](https://oeis.org/A373687) |
 | Heptagonal | [HeptagonalFull.lean](HeptagonalFull.lean) | [A374344](https://oeis.org/A374344) |
 
+**Prior work.** Ali Romman’s [Lean proof of all six cases](https://github.com/aliromman/math/tree/fdede1b71dae4223dbe24592137e2082fc985d55/conjectures/PracticalPolygons) appeared in [PR 73](https://github.com/aliromman/math/pull/73) in November 2026. It uses multiples of powers of five with a final correction modulo 25. The binary method below also has precedents. The [nonagonal](https://github.com/lefttosolve2/open-math-agents/pull/8670) and [11-gonal](https://github.com/lefttosolve2/open-math-agents/pull/8639) proofs by physbuzz already use the ratios 9 and 13 and a bounded last shift. These two files give alternative proofs for the pentagonal and heptagonal cases.
+
 ## Practical multiples
 
 A number is practical if every positive integer up to it is a sum of distinct positive divisors. For $M=2^j$ and $1\le t\le 2M$, the product $Mt$ is practical. Absorb any factors of two from $t$ into $M$. For odd $t>1$, write a desired sum $u\le Mt$ as $r+tq$ with $r<t$ and $q\le M$. Expand $r$ and $q$ in binary. Their place values are at most $M$. The divisors used by the first expansion are powers of two, and those used by the second are $t$ times powers of two. The two sets are disjoint. If $t=1$, binary expansion alone suffices.
