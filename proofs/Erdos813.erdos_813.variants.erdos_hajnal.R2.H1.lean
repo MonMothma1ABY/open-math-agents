@@ -1,31 +1,22 @@
 import OMAReductions.R_Erdos813_erdos_813_variants_erdos_hajnal_R2
 
-open Filter Asymptotics
+-- Source: https://github.com/lefttosolve2/open-math-agents/pull/211177
+-- Shortened from the original proof by PhantasticUniverse.
+open Filter Asymptotics Real
 
 theorem OMA.solution :
     OMA.R_Erdos813_erdos_813_variants_erdos_hajnal_R2.H1 := by
-  rintro ⟨C, N₀, _, hN₀⟩
+  rintro ⟨C, N, _, H⟩
+  have root (k : ℕ) {a b : ℕ} (h : a ≤ C * b) :
+      (a : ℝ) ^ (k : ℝ)⁻¹ ≤ (C : ℝ) ^ (k : ℝ)⁻¹ * (b : ℝ) ^ (k : ℝ)⁻¹ := by
+    rw [← mul_rpow (by positivity) (by positivity)]
+    exact rpow_le_rpow (by positivity) (by exact_mod_cast h) (by positivity)
   constructor
-  · rw [Asymptotics.isBigO_iff]
-    refine ⟨(C : ℝ) ^ (1 / 3 : ℝ), eventually_atTop.mpr ⟨N₀, fun n hn => ?_⟩⟩
-    rw [Real.norm_of_nonneg (Real.rpow_nonneg (Nat.cast_nonneg n) _),
-      Real.norm_of_nonneg (Nat.cast_nonneg _)]
-    have h1 : (n : ℝ) ≤ (C : ℝ) * (Erdos813.h n : ℝ) ^ ((3 : ℕ) : ℝ) := by
-      rw [Real.rpow_natCast]
-      exact_mod_cast (hN₀ n hn).1
-    have hpow := Real.rpow_le_rpow (Nat.cast_nonneg n) h1 (by norm_num : (0 : ℝ) ≤ 1 / 3)
-    rw [Real.mul_rpow (Nat.cast_nonneg C) (Real.rpow_nonneg (Nat.cast_nonneg _) _),
-      ← Real.rpow_mul (Nat.cast_nonneg _)] at hpow
-    norm_num at hpow
-    exact hpow
-  · rw [Asymptotics.isBigO_iff]
-    refine ⟨(C : ℝ) ^ (1 / 2 : ℝ), eventually_atTop.mpr ⟨N₀, fun n hn => ?_⟩⟩
-    rw [Real.norm_of_nonneg (Nat.cast_nonneg _),
-      Real.norm_of_nonneg (Real.rpow_nonneg (Nat.cast_nonneg n) _)]
-    have h1 : (Erdos813.h n : ℝ) ^ ((2 : ℕ) : ℝ) ≤ (C : ℝ) * (n : ℝ) := by
-      rw [Real.rpow_natCast]
-      exact_mod_cast (hN₀ n hn).2
-    have hpow := Real.rpow_le_rpow (Real.rpow_nonneg (Nat.cast_nonneg _) _) h1 (by norm_num : (0 : ℝ) ≤ 1 / 2)
-    rw [← Real.rpow_mul (Nat.cast_nonneg _), Real.mul_rpow (Nat.cast_nonneg C) (Nat.cast_nonneg n)] at hpow
-    norm_num at hpow
-    exact hpow
+  · refine isBigO_iff.mpr ⟨(C : ℝ) ^ (1 / 3 : ℝ), eventually_atTop.mpr ⟨N, fun n hn ↦ ?_⟩⟩
+    have r := root 3 (H n hn).1
+    rw [Nat.cast_pow, pow_rpow_inv_natCast (by positivity) (by decide)] at r
+    simpa [norm_eq_abs, abs_of_nonneg (rpow_nonneg (Nat.cast_nonneg _) _), one_div] using r
+  · refine isBigO_iff.mpr ⟨(C : ℝ) ^ (1 / 2 : ℝ), eventually_atTop.mpr ⟨N, fun n hn ↦ ?_⟩⟩
+    have r := root 2 (H n hn).2
+    rw [Nat.cast_pow, pow_rpow_inv_natCast (by positivity) (by decide)] at r
+    simpa [norm_eq_abs, abs_of_nonneg (rpow_nonneg (Nat.cast_nonneg _) _), one_div] using r
