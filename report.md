@@ -1,4 +1,4 @@
 ## Land audit
 
-Results: ok 30
-Queued after this run: 14998 (92 unresolved)
+Results: ok 25, retry-fault 5
+Queued after this run: 15133 (92 unresolved)
